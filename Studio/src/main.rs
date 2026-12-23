@@ -4,9 +4,9 @@ mod ui_skin;
 use picorem_studio::{
     appearance, backup,
     catalog::{encode, Catalog},
-    catalog_db, command_manager, designer_tools, device, discovery, firmware_update, interop,
+    catalog_db, command_manager, designer_tools, device, discovery, firmware_update, hybrid_layout, interop,
     layout::{self, Page, Project, Widget, ICON_NAMES, KEYS, TYPES},
-    learned, maintenance, native_backup,
+    learned, maintenance, native_backup, profile_review,
     protocol::{Client, Endpoint, Entry, Info, Power},
     recovery, simulation, sources, studio_tools, wireless,
     workspace::{self, Workspace},
@@ -230,6 +230,36 @@ struct TemplatePreview {
     title: String,
     missing: Vec<String>,
 }
+struct CatalogHybrid {
+    model: usize,
+    name: String,
+    selected: Vec<bool>,
+    style: hybrid_layout::Navigation,
+    result: Result<hybrid_layout::Plan>,
+}
+impl CatalogHybrid {
+    fn new(index: usize, model: &picorem_studio::catalog::Model, name: &str,
+           selected: &[bool], style: hybrid_layout::Navigation) -> Self {
+        Self {
+            model: index,
+            name: name.to_owned(),
+            selected: selected.to_vec(),
+            style,
+            result: hybrid_layout::device(model, name, selected, style),
+        }
+    }
+    fn matches(&self, index: usize, name: &str, selected: &[bool], style: hybrid_layout::Navigation) -> bool {
+        self.model == index && self.name == name && self.selected.as_slice() == selected && self.style == style
+    }
+}
+struct HybridPreview {
+    owner: Option<String>,
+    original: Project,
+    origins: Vec<hybrid_layout::Origin>,
+    style: hybrid_layout::Navigation,
+    fill_missing: bool,
+    result: Result<hybrid_layout::Plan>,
+}
 struct Studio {
     project: Project,
     cat: Catalog,
@@ -259,6 +289,7 @@ struct Studio {
     designer_clipboard: Option<designer_tools::Clipboard>,
     group_drag: Option<GroupDrag>,
     template_preview: Option<TemplatePreview>,
+    hybrid_preview: Option<HybridPreview>,
     assign_query: String,
     preview_contact: Option<(usize, Instant, designer_tools::TouchContact)>,
     preview_footer: Option<usize>,
@@ -271,6 +302,9 @@ struct Studio {
     query: String,
     model: Option<usize>,
     chosen: Vec<bool>,
+    catalog_supported: Vec<bool>,
+    catalog_nav: hybrid_layout::Navigation,
+    catalog_hybrid: Option<CatalogHybrid>,
     name: String,
     ports: Vec<String>,
     port: String,
@@ -332,6 +366,10 @@ struct Studio {
     record_details: Option<serde_json::Value>,
     catalog_report: String,
     db_worker: Option<mpsc::Receiver<Result<String>>>,
+    db_backup_job: Option<bool>, // true = restore; false = export
+    db_restore_path: Option<PathBuf>,
+    db_catalog_count: Option<Result<usize>>,
+    db_count_worker: Option<mpsc::Receiver<Result<usize>>>,
     db_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     coverage_worker: Option<mpsc::Receiver<Result<String>>>,
     harmony_root: Option<PathBuf>,
@@ -483,6 +521,7 @@ impl Studio {
             designer_clipboard: None,
             group_drag: None,
             template_preview: None,
+            hybrid_preview: None,
             assign_query: String::new(),
             preview_contact: None,
             preview_footer: None,
@@ -495,6 +534,9 @@ impl Studio {
             query: String::new(),
             model: None,
             chosen: vec![],
+            catalog_supported: vec![],
+            catalog_nav: hybrid_layout::Navigation::Buttons,
+            catalog_hybrid: None,
             name: "Living room".into(),
             ports: vec![],
             port: String::new(),
@@ -550,6 +592,10 @@ impl Studio {
             record_details: None,
             catalog_report: String::new(),
             db_worker: None,
+            db_backup_job: None,
+            db_restore_path: None,
+            db_catalog_count: None,
+            db_count_worker: None,
             db_cancel: None,
             coverage_worker: None,
             harmony_root: None,
@@ -1073,6 +1119,7 @@ impl Studio {
             self.clear_designer_selection();
             self.designer_history = Default::default();
             self.template_preview = None;
+            self.hybrid_preview = None;
             self.preview = false;
             self.confirm = false;
             self.path = None;
@@ -1264,7 +1311,7 @@ impl Studio {
             }
         });
         if devices == 0 {
-            ui.label("Search by brand and model, then test commands before creating your first device profile.");
+            ui.label("Start in Device Library: import or index IR codes, search by brand and model, test a code set, then create its suggested layout. Recover from PicoRem if it already has profiles.");
         } else {
             ui.label(format!(
                 "{configured} of {} profiles compile successfully.",
@@ -1526,6 +1573,11 @@ impl Studio {
                     self.framed_profile_preview(ui,1.12);
                     ui.add_space(12.);
                     if ui.add_enabled(self.ws.selected.is_some(),ui_skin::primary(ui,"edit","Open Remote Designer").min_size(Vec2::new(ui.available_width(),34.))).clicked(){self.tab=3;}
+                    if ui.add_enabled(self.ws.selected.is_some() && !self.project.base.is_empty(),
+                        ui_skin::button(ui,"spark","Suggest layout…").min_size(Vec2::new(ui.available_width(),34.)))
+                        .on_hover_text("Preview an automatic layout for this profile without changing it.").clicked() {
+                        self.open_hybrid_preview();
+                    }
                     if ui.add(ui_skin::button(ui,"palette","Manage appearance").min_size(Vec2::new(ui.available_width(),34.))).clicked(){self.tab=5;}
                 });
             });
@@ -1623,8 +1675,10 @@ impl Studio {
                         .clicked()
                     {
                         let r = self.create_activity();
-                        if let Some((p, roles)) = self.report(r) {
-                            self.add_context(p, "Multi-device activity".into(), 2);
+                        if let Some((plan, roles)) = self.report(r) {
+                            let coverage = plan.coverage.summary();
+                            self.add_context(plan.project, "Multi-device activity".into(), 2);
+                            self.status = format!("Activity layout ready: {coverage}. Configure start and stop sequences.");
                             if let Some(c) = self.ws.contexts.last_mut() {
                                 c.roles = roles;
                             }
@@ -1670,6 +1724,15 @@ impl Studio {
                         {
                             self.select_context(id.clone());
                             self.tab = 10;
+                        }
+                        if ui.add(ui_skin::button(ui, "spark", "Suggest layout…"))
+                            .on_hover_text("Preview a hybrid layout for this device or activity; keep the current layout until you accept.")
+                            .clicked()
+                        {
+                            if self.ws.selected.as_ref() != Some(&id) {
+                                self.select_context(id.clone());
+                            }
+                            self.open_hybrid_preview();
                         }
                     });
                 });
@@ -1737,51 +1800,42 @@ impl Studio {
             }
         }
     }
-    fn create_activity(&self) -> Result<(Project, [String; 3])> {
-        let mut p = self
-            .ws
-            .contexts
-            .iter()
-            .find(|c| c.id == self.roles[0])
-            .ok_or("Choose a primary device")?
-            .project
-            .clone();
+    fn create_activity(&self) -> Result<(hybrid_layout::Plan, [String; 3])> {
+        let mut p = self.ws.contexts.iter()
+            .find(|c| c.id == self.roles[0] && !c.activity())
+            .ok_or("Choose a primary device")?.project.clone();
+        let navigation = hybrid_layout::Navigation::for_project(&p);
+        // Match the primary's actual keypad first; other devices cannot
+        // steal these bindings. Audio overrides volume only when available.
+        hybrid_layout::fill_missing(&mut p)?;
+        let mut origins = vec![hybrid_layout::Origin::Primary; layout::base_info(&p.base)?.names.len()];
         p.name = workspace::clean_name(&self.activity_name, 31);
         p.fork_identity()?;
         p.base = layout::set_activity(&p.base, true, &[], &[])?;
         for (role, id) in self.roles.iter().enumerate().skip(1) {
-            if let Some(c) = self.ws.contexts.iter().find(|c| &c.id == id) {
-                let source = &c.project;
-                let indices = workspace::merge_commands(&mut p, source)?;
-                if role == 1 {
-                    for n in [7, 11] {
-                        let v = source.base[40 + n];
-                        p.base[40 + n] = if v == 255 { 255 } else { indices[v as usize] };
-                    }
-                    let source_info = layout::base_info(&source.base)?;
-                    let matches: Vec<_> = source_info
-                        .names
-                        .iter()
-                        .enumerate()
-                        .filter(|(n, name)| {
-                            source_info.routes[*n] != 3
-                                && studio_tools::matches_control("Mute", name)
-                        })
-                        .map(|(n, _)| n)
-                        .collect();
-                    for page in &mut p.pages {
-                        for w in &mut page.widgets {
-                            if w.kind == 1 && studio_tools::matches_control("Mute", &w.label) {
-                                if matches.len() == 1 {
-                                    w.action = indices[matches[0]] as u16;
-                                }
-                            }
-                        }
+            if id.is_empty() { continue; }
+            let c = self.ws.contexts.iter().find(|c| &c.id == id && !c.activity())
+                .ok_or("Selected activity device is no longer available")?;
+            let mut source = c.project.clone();
+            hybrid_layout::fill_missing(&mut source)?;
+            let before = origins.len();
+            let indices = workspace::merge_commands(&mut p, &source)?;
+            let origin = if role == 1 { hybrid_layout::Origin::Audio } else { hybrid_layout::Origin::Display };
+            origins.resize(layout::base_info(&p.base)?.names.len(), origin);
+            for &index in &indices {
+                if index as usize >= before { origins[index as usize] = origin; }
+            }
+            if role == 1 {
+                for n in [7, 11] {
+                    let v = source.base[40 + n];
+                    if let Some(&index) = indices.get(v as usize) {
+                        p.base[40 + n] = index;
                     }
                 }
             }
         }
-        Ok((p, self.roles.clone()))
+        let plan = hybrid_layout::generate(&p, navigation, false, &origins)?;
+        Ok((plan, self.roles.clone()))
     }
     fn open_profile(&mut self) {
         if let Some(p) = file_open(
@@ -1840,6 +1894,7 @@ impl Studio {
         self.clear_designer_selection();
         self.designer_history = Default::default();
         self.template_preview = None;
+        self.hybrid_preview = None;
         self.reviewed = None;
         self.sync_confirm = false;
         self.confirm = false;
@@ -1867,7 +1922,7 @@ impl Studio {
             if self.command_index>=cmds.len(){self.command_index=0;self.command_name.clear();}
             if self.command_name.is_empty(){self.command_name=cmds[self.command_index].name.clone();}
             let dead=command_manager::unused(&self.project).unwrap_or_default();
-            ui.label(format!("{} / 128 commands · {} not reachable from any control",cmds.len(),dead.len()));
+            ui.label(format!("{} / 128 commands · {} without direct or sequence references (including identical aliases)",cmds.len(),dead.len()));
             egui::ScrollArea::vertical().id_salt("command-manager-list").max_height(200.).show(ui,|ui|{
                 for (n,c) in cmds.iter().enumerate(){
                     let k=match c.kind{0=>"IR",1=>"UDP",2=>"BLE",_=>"Sequence"};
@@ -1880,7 +1935,7 @@ impl Studio {
             let idx=self.command_index;let cmd=&cmds[idx];
             ui.separator();
             ui.label(format!("{} — {} payload bytes",cmd.name,cmd.payload.len()));
-            if cmd.references.is_empty(){ui.weak("No direct references.");}
+            if cmd.references.is_empty(){ui.weak("No direct references. Identical signal aliases can share another control.");}
             else{egui::ScrollArea::vertical().id_salt("command-uses").max_height(90.).show(ui,|ui|{for used in &cmd.references{ui.label(used);}});}
             ui.horizontal_wrapped(|ui|{
                 ui.label("Command name");ui.text_edit_singleline(&mut self.command_name);
@@ -2131,6 +2186,9 @@ impl Studio {
         self.retain_edit = None;
         self.model = None;
         self.chosen.clear();
+        self.catalog_supported.clear();
+        self.catalog_hybrid = None;
+        self.hybrid_preview = None;
         self.observations.clear();
         self.db_alternatives.clear();
         self.live_dialog = false;
@@ -2263,6 +2321,89 @@ impl Studio {
             });
         }
     }
+    fn catalog_backup_idle(&self) -> bool {
+        self.worker.is_none() && self.db_worker.is_none() && self.coverage_worker.is_none()
+            && self.db_load.is_none() && self.db_count_worker.is_none() && !self.search_busy()
+    }
+    fn start_index_backup(&mut self, selected: PathBuf, restore: bool) {
+        if !self.catalog_backup_idle() { return; }
+        let active = state_dir().join("catalog.sqlite3");
+        let (source, destination) = if restore { (selected, active) } else { (active, selected) };
+        let (tx, rx) = mpsc::channel();
+        self.db_worker = Some(rx);
+        self.db_backup_job = Some(restore);
+        self.status = if restore { "Verifying and restoring indexed catalog…" } else { "Creating verified SQLite catalog backup…" }.into();
+        std::thread::spawn(move || {
+            let result = catalog_db::backup_index(&source, &destination).map(|r| {
+                let prior = r.previous.map(|p| format!(" Previous database retained at {}.", p.display())).unwrap_or_default();
+                let harmony = if r.deferred > 0 { format!(" {} deferred Harmony models; keep/remount the external archive separately.", r.deferred) } else { String::new() };
+                format!("Catalog {}: {} models · {:.1} MiB · {}.{prior}{harmony}",
+                    if restore { "restored" } else { "exported" }, r.models, r.bytes as f64 / 1048576., destination.display())
+            });
+            let _ = tx.send(result);
+        });
+    }
+    fn indexed_catalog_backup_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Indexed IR catalog");
+        let file = state_dir().join("catalog.sqlite3");
+        let indexed = file.is_file();
+        if indexed && self.db_inventory.is_empty() && self.db_catalog_count.is_none() && self.catalog_backup_idle() {
+            let (tx,rx)=mpsc::channel();
+            let file=file.clone();
+            self.db_count_worker=Some(rx);
+            std::thread::spawn(move||{let _=tx.send(catalog_db::model_count(&file));});
+        }
+        let ready = self.catalog_backup_idle();
+        if let Ok(meta) = std::fs::metadata(&file) {
+            let count = if !self.db_inventory.is_empty() {
+                format!("{} models", self.db_inventory.iter().map(|x| x.models).sum::<usize>())
+            } else {
+                match &self.db_catalog_count {
+                    Some(Ok(n))=>format!("{n} models"),
+                    Some(Err(e))=>format!("Model count unavailable: {e}"),
+                    None if self.db_count_worker.is_some()=>"Counting models…".into(),
+                    None=>"Model count pending".into(),
+                }
+            };
+            ui.label(format!("{count} · {:.1} MiB on disk", meta.len() as f64 / 1048576.));
+            if ui.add_enabled(ready,egui::Button::new("Refresh catalog count")).clicked(){
+                self.db_catalog_count=None;
+                self.db_inventory.clear();
+            }
+        } else {
+            ui.label("No indexed catalog installed.");
+        }
+        ui.weak("A SQLite backup includes all indexed commands, provenance and validation records. Keep any external Harmony archive separately; local profiles and imported JSON records are backed up in the native workspace.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(ready && indexed, ui_skin::button(ui, "upload", "Export complete indexed catalog…")).clicked() {
+                if let Some(p) = file_save("PicoRem-catalog.sqlite3", "sqlite3") {
+                    self.start_index_backup(p, false);
+                }
+            }
+            if ui.add_enabled(ready, ui_skin::button(ui, "download", "Restore indexed catalog…")).clicked() {
+                self.db_restore_path = file_open("PicoRem indexed catalog backup", &["sqlite3", "sqlite", "db"]);
+            }
+        });
+        let mut restore = None;
+        let mut cancel = false;
+        if let Some(p) = &self.db_restore_path {
+            ui.colored_label(IRIS, "Replace the indexed database locally? Your previous database will be retained as a separate file. Profiles, learned IR and local JSON records remain unchanged.");
+            ui.label(p.display().to_string());
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(ready, ui_skin::primary(ui, "check", "Restore & verify")).clicked() { restore = Some(p.clone()); }
+                if ui.button("Cancel").clicked() { cancel = true; }
+            });
+        }
+        if let Some(p) = restore {
+            self.db_restore_path = None;
+            self.start_index_backup(p, true);
+        } else if cancel {
+            self.db_restore_path = None;
+        }
+        if self.db_backup_job.is_some() {
+            ui.horizontal(|ui| { ui.spinner(); ui.label("Validating and copying the database. Keep Studio open."); });
+        }
+    }
     fn backup(&mut self, ui: &mut egui::Ui) {
         heading(
             ui,
@@ -2270,6 +2411,8 @@ impl Studio {
             "Preserve your configuration and restore profiles.",
         );
         self.native_backup_ui(ui);
+        ui.separator();
+        self.indexed_catalog_backup_ui(ui);
         ui.separator();
         if ui.button("Export workspace backup…").clicked() {
             self.stash();
@@ -2434,7 +2577,7 @@ impl Studio {
                 }
             }
         }
-        if ui.button("Export IR catalog backup…").clicked() {
+        if ui.button("Export imported/opened IR records (JSON)…").clicked() {
             if let Some(p) = file_save("PicoRem-catalog.json", "json") {
                 let r = serde_json::to_vec_pretty(&self.cat)
                     .map_err(|e| e.to_string())
@@ -2575,27 +2718,42 @@ impl Studio {
             });
             let valid=self.reviewed.as_ref().is_some_and(|(_,_,b)|*b==images);
             if !valid {self.sync_confirm=false;ui.label("Review the current target before installing. Changes to the project require a new review.");return;}
-            let (directory,reviews,_)=self.reviewed.as_ref().unwrap().clone();
+            let (directory,reviews,_)=self.reviewed.as_ref().unwrap();
             ui.add_space(8.);
-            ui.label(format!("Remote: {} of {} profile slots occupied",directory.entries.len(),directory.capacity));
+            let free=usize::from(directory.capacity).saturating_sub(directory.entries.len());
+            let ids:BTreeSet<_>=reviews.iter().map(|r|r.identity).collect();
+            let new_slots=ids.iter().filter(|id|!directory.entries.iter().any(|e| &e.identity==*id)).count();
+            let capacity_ok=new_slots<=free && ids.len()==reviews.len();
+            let identical=reviews.iter().filter(|r|r.status=="Identical package").count();
+            ui.label(format!("Remote: {} of {} slots occupied · {free} free · {new_slots} new slots needed · {identical} identical configurations",directory.entries.len(),directory.capacity));
+            if !capacity_ok {
+                self.sync_confirm=false;
+                ui.colored_label(IRIS, "Insufficient profile slots or duplicate identities. Adjust the selection before installing.");
+            } else {
+                ui.weak(format!("{} slots will remain free after installation.",free-new_slots));
+            }
             for (i,r) in reviews.iter().enumerate(){
                 ui.push_id(("profile-review",i),|ui|{
                     egui::CollapsingHeader::new(format!("{} — {}",r.name,r.status)).default_open(reviews.len()==1).show(ui,|ui|{
-                        egui::Grid::new("key-comparison").striped(true).num_columns(4).show(ui,|ui|{
-                            for h in ["Physical key","Saved remote","Proposed","Change"]{ui.strong(h);}ui.end_row();
-                            for row in &r.keys{
-                                ui.label(&row.key);ui.label(row.installed.as_deref().unwrap_or("Unassigned"));
-                                ui.label(row.proposed.as_deref().unwrap_or("Unassigned"));ui.label(&row.change);ui.end_row();
-                            }
+                        let changed=r.keys.iter().filter(|row|row.change!="Unchanged").count();
+                        egui::CollapsingHeader::new(format!("Physical keys ({changed} changed)")).default_open(changed>0).show(ui,|ui|{
+                            egui::Grid::new("key-comparison").striped(true).num_columns(4).show(ui,|ui|{
+                                for h in ["Physical key","Saved remote","Proposed","Change"]{ui.strong(h);}ui.end_row();
+                                for row in &r.keys{
+                                    ui.label(&row.key);ui.label(row.installed.as_deref().unwrap_or("Unassigned"));
+                                    ui.label(row.proposed.as_deref().unwrap_or("Unassigned"));ui.label(&row.change);ui.end_row();
+                                }
+                            });
                         });
+                        profile_details_ui(ui,&r.details);
                     });
                 });
             }
             if images.len()==1 {if ui.checkbox(&mut self.make_active,"Make this profile active after verified installation").changed(){self.sync_confirm=false;}}
             else{self.make_active=false;}
-            ui.checkbox(&mut self.sync_confirm,"I reviewed these exact changes and approve writing them to PicoRem.");
-            if ui.add_enabled(self.sync_confirm,egui::Button::new("Install & verify").fill(iris_fill(self.dark))).clicked(){
-                let active=self.make_active;self.reviewed=None;
+            ui.add_enabled(capacity_ok,egui::Checkbox::new(&mut self.sync_confirm,"I reviewed these exact changes and approve writing them to PicoRem."));
+            if ui.add_enabled(capacity_ok && self.sync_confirm,egui::Button::new("Install & verify").fill(iris_fill(self.dark))).clicked(){
+                let active=self.make_active;let directory=(*directory).clone();self.reviewed=None;
                 self.run(move|c|{let msg=device::install_reviewed(c,&images,&directory,active)?;Ok(mutation(c,msg))});
             }
         });
@@ -2863,6 +3021,7 @@ impl Studio {
         if !self.preview
             && !ui.ctx().wants_keyboard_input()
             && self.template_preview.is_none()
+            && self.hybrid_preview.is_none()
             && !self.command_manager_open
             && !self.sim_open
         {
@@ -3112,6 +3271,97 @@ impl Studio {
             self.template_preview = None;
         }
     }
+    fn open_hybrid_preview(&mut self) {
+        if self.ws.selected.is_none() || layout::base_info(&self.project.base).is_err() {
+            self.status = "Select a configured profile with commands to suggest a layout.".into();
+            return;
+        }
+        let original = self.project.clone();
+        let style = hybrid_layout::Navigation::for_project(&original);
+        let context = self.ws.contexts.iter().find(|c| Some(&c.id) == self.ws.selected.as_ref());
+        let activity = layout::base_info(&original.base).is_ok_and(|i| i.kind == 1);
+        let mut sources = Vec::new();
+        if activity {
+            if let Some(context) = context {
+                for (n, id) in context.roles.iter().enumerate() {
+                    if let Some(source) = self.ws.contexts.iter().find(|c| &c.id == id && !c.activity()) {
+                        let origin = [hybrid_layout::Origin::Primary, hybrid_layout::Origin::Audio, hybrid_layout::Origin::Display][n];
+                        sources.push((&source.project, origin));
+                    }
+                }
+            }
+        }
+        let origins = match hybrid_layout::activity_origins(&original, &sources) {
+            Ok(origins) => origins,
+            Err(e) => { self.status = format!("Error: {e}"); return; }
+        };
+        let fill_missing = !activity;
+        let result = hybrid_layout::generate(&original, style, fill_missing, &origins);
+        self.template_preview = None;
+        self.hybrid_preview = Some(HybridPreview {
+            owner: self.ws.selected.clone(), original, origins, style, fill_missing, result,
+        });
+    }
+    fn hybrid_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.hybrid_preview.as_mut() else { return; };
+        let stale = plan.owner != self.ws.selected || plan.original != self.project;
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Suggested layout")
+            .open(&mut open).default_width(570.).vscroll(true).show(ctx, |ui| {
+                ui.heading(&plan.original.name);
+                ui.label("Preview a layout based on the commands already in this profile. Applying it replaces the current touchscreen pages; existing physical assignments, commands, activity sequences and icon assets are retained. Nothing is sent to PicoRem.");
+                let old_style = plan.style;
+                let old_fill = plan.fill_missing;
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut plan.style, hybrid_layout::Navigation::Buttons, "Directional buttons");
+                    ui.selectable_value(&mut plan.style, hybrid_layout::Navigation::Gesture, "Gesture touchpad");
+                });
+                if layout::base_info(&plan.original.base).is_ok_and(|i| i.kind == 0) {
+                    ui.checkbox(&mut plan.fill_missing, "Automatically fill unassigned physical keys");
+                }
+                if old_style != plan.style || old_fill != plan.fill_missing {
+                    plan.result = hybrid_layout::generate(&plan.original, plan.style, plan.fill_missing, &plan.origins);
+                }
+                match &plan.result {
+                    Ok(next) => {
+                        ui.label(format!("Current layout: {} pages  →  Suggested layout: {} pages",
+                            plan.original.pages.len(), next.project.pages.len()));
+                        hybrid_overview(ui, next);
+                    }
+                    Err(e) => { ui.colored_label(IRIS, e); }
+                }
+                if stale { ui.colored_label(IRIS, "Configuration changed. Cancel and reopen to regenerate."); }
+                ui.horizontal(|ui| {
+                    apply = ui.add_enabled(!stale && plan.result.is_ok(), ui_skin::primary(ui, "check", "Use suggested layout")).clicked();
+                    cancel = ui.button("Keep current layout").clicked();
+                });
+            });
+        if apply {
+            let preview = self.hybrid_preview.take().unwrap();
+            if let Ok(next) = preview.result {
+                // Suggestions can be opened outside the designer. Associate the
+                // original snapshot with the selected profile before recording
+                // the replacement so Undo works even from Devices or Activities.
+                self.designer_history.enter(self.ws.selected.as_deref(), &self.project);
+                self.designer_history.record(&self.project, false);
+                self.project = next.project;
+                self.designer_history.record(&self.project, false);
+                self.page = self.project.initial as usize;
+                self.clear_designer_selection();
+                self.key_selected = None;
+                self.reviewed = None;
+                self.confirm = false;
+                self.sync_confirm = false;
+                self.preview = false;
+                self.tab = 3;
+                self.status = format!("Suggested layout applied: {}. Undo is available; review before syncing.", next.coverage.summary());
+            }
+        } else if cancel || !open {
+            self.hybrid_preview = None;
+        }
+    }
     fn designer(&mut self, ui: &mut egui::Ui) {
         self.designer_history
             .enter(self.ws.selected.as_deref(), &self.project);
@@ -3155,6 +3405,12 @@ impl Studio {
                 self.command_manager_open = true;
                 self.command_name.clear();
                 self.command_confirm = false;
+            }
+            if ui.add_enabled(
+                !self.preview && self.ws.selected.is_some() && !self.project.base.is_empty(),
+                ui_skin::button(ui, "spark", "Suggest layout…"),
+            ).on_hover_text("Preview a hybrid layout without changing the current profile.").clicked() {
+                self.open_hybrid_preview();
             }
             if ui
                 .add(ui_skin::button(ui, "play", "Behavioral preview…"))
@@ -3611,50 +3867,7 @@ impl Studio {
         }
     }
     fn draw_icon(&self, p: &egui::Painter, id: u16, r: Rect, fg: Color32) {
-        if (1..=12).contains(&id) {
-            let offset = (id as usize - 1) * 392;
-            let a = &MASKS[offset..offset + 392];
-            let d = r.width() / 28.;
-            for y in 0..28 {
-                for x in 0..28 {
-                    let b = a[y * 14 + x / 2];
-                    let alpha = if x % 2 == 0 { b >> 4 } else { b & 15 };
-                    if alpha != 0 {
-                        p.rect_filled(
-                            Rect::from_min_size(
-                                r.min + Vec2::new(x as f32 * d, y as f32 * d),
-                                Vec2::splat(d + 0.25),
-                            ),
-                            0.,
-                            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), alpha * 17),
-                        );
-                    }
-                }
-            }
-        } else if id >= 0x8000 {
-            if let Some(a) = self.project.icons.get((id - 0x8000) as usize) {
-                let (w, h) = (a.w as usize, a.h as usize);
-                let d = (r.width() / w as f32).min(r.height() / h as f32);
-                for y in 0..h {
-                    for x in 0..w {
-                        let n = 2 * (y * w + x);
-                        if !a.mask
-                            || a.data[2 * w * h + y * w.div_ceil(8) + x / 8] & (0x80 >> (x % 8))
-                                != 0
-                        {
-                            p.rect_filled(
-                                Rect::from_min_size(
-                                    r.min + Vec2::new(x as f32 * d, y as f32 * d),
-                                    Vec2::splat(d + 0.25),
-                                ),
-                                0.,
-                                rgb(u16::from_le_bytes([a.data[n], a.data[n + 1]])),
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        paint_profile_icon(&self.project, p, id, r, fg);
     }
     fn icon_swatch(&self, ui: &mut egui::Ui, id: u16, bg: u16, fg: u16) {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
@@ -4318,7 +4531,18 @@ impl Studio {
         let m = &self.cat.models[i];
         self.model = Some(i);
         self.name = workspace::clean_name(&m.model, 31);
-        self.chosen = studio_tools::suggested(m);
+        self.catalog_nav = hybrid_layout::Navigation::for_device(&format!("{} {} {}", m.brand, m.model, m.category));
+        self.catalog_supported = hybrid_layout::all_supported(m);
+        self.chosen = self.catalog_supported.clone();
+        let mut preview = CatalogHybrid::new(i, m, &self.name, &self.chosen, self.catalog_nav);
+        // Prefer ALL supported commands. Only use the established budgeted
+        // recommendation when the full device does not fit. Omitted choices
+        // are shown explicitly and remain in the catalog for another profile.
+        if preview.result.is_err() && self.chosen.iter().any(|&v| v) {
+            self.chosen = studio_tools::suggested(m);
+            preview = CatalogHybrid::new(i, m, &self.name, &self.chosen, self.catalog_nav);
+        }
+        self.catalog_hybrid = Some(preview);
         let db = state_dir().join("catalog.sqlite3");
         self.observations =
             catalog_db::observations(&db, m).unwrap_or_else(|_| vec![None; m.commands.len()]);
@@ -4333,6 +4557,13 @@ impl Studio {
         self.catalog_remove_confirm = false;
     }
     fn poll_catalog(&mut self, ctx: &egui::Context) {
+        if let Some(rx)=&self.db_count_worker {
+            match rx.try_recv() {
+                Ok(result)=>{self.db_count_worker=None;self.db_catalog_count=Some(result);}
+                Err(mpsc::TryRecvError::Disconnected)=>{self.db_count_worker=None;self.db_catalog_count=Some(Err("Catalog count worker stopped".into()));}
+                Err(mpsc::TryRecvError::Empty)=>ctx.request_repaint_after(Duration::from_millis(100)),
+            }
+        }
         self.poll_search(ctx);
         if let Some(rx) = &self.coverage_worker {
             match rx.try_recv() {
@@ -4356,6 +4587,7 @@ impl Studio {
                 Ok(result) => {
                     self.db_worker = None;
                     self.db_cancel = None;
+                    let backup_job = self.db_backup_job.take();
                     if let Some(msg) = self.report(result) {
                         if msg.contains('\n') {
                             self.catalog_report = msg;
@@ -4364,18 +4596,29 @@ impl Studio {
                         } else {
                             self.status = msg;
                         }
-                        self.db_active = state_dir().join("catalog.sqlite3").exists();
-                        self.db_offset = 0;
-                        self.db_inventory.clear();
-                        self.db_filters = Default::default();
-                        if self.db_active {
-                            self.refresh_db();
+                        if backup_job != Some(false) {
+                            self.db_active = state_dir().join("catalog.sqlite3").exists();
+                            self.db_offset = 0;
+                            self.db_inventory.clear();
+                            self.db_catalog_count=None;
+                            self.db_filters = Default::default();
+                            if backup_job == Some(true) {
+                                self.db_brand.clear();
+                                self.db_category.clear();
+                                self.db_source.clear();
+                                self.catalog_hybrid = None;
+                                self.catalog_supported.clear();
+                                self.db_alternatives.clear();
+                                self.observations.clear();
+                            }
+                            if self.db_active { self.refresh_db(); }
                         }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.db_worker = None;
                     self.db_cancel = None;
+                    self.db_backup_job = None;
                     self.status = "Catalog worker stopped".into();
                 }
                 Err(_) => {
@@ -4422,10 +4665,30 @@ impl Studio {
             "Device Library",
             "Find and test IR commands, add devices, and import your existing catalogs.",
         );
+        if self.db_backup_job.is_some() || self.db_count_worker.is_some() {
+            ui.spinner();
+            ui.label("Catalog maintenance is in progress. Device Library will reopen when it finishes.");
+            return;
+        }
+        let indexed = state_dir().join("catalog.sqlite3").exists();
+        if !indexed && self.cat.models.iter().all(|m| m.source == "synthetic-demo") {
+            panel(ui, |ui| {
+                ui_skin::section(ui, "search", "Get your first device");
+                ui.label("Import an IR file, restore an existing catalog, or choose an online IR source in Index sources below. Then search for your equipment and preview its automatic layout.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(self.catalog_backup_idle(), ui_skin::primary(ui,"folder","Import IR file…")).clicked() {
+                        self.import_catalog();
+                    }
+                    if ui.add(ui_skin::button(ui,"download","Restore a catalog…")).clicked() {
+                        self.tab = 7;
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
         self.learned_ui(ui);
         self.local_catalog_ui(ui);
         self.stage_ui(ui);
-        let indexed = state_dir().join("catalog.sqlite3").exists();
         ui.horizontal_wrapped(|ui| {
             if indexed {
                 let n: usize = self.db_inventory.iter().map(|x| x.models).sum();
@@ -4798,7 +5061,7 @@ impl Studio {
                     })();
                     if self.report(result).is_some() {
                         self.project = p;
-                        self.status = "Commands added. Assign them in Remote Designer.".into();
+                        self.status = "Commands added. Use Suggest layout to place them automatically, or edit manually.".into();
                         self.tab = 3;
                     }
                 }
@@ -5038,7 +5301,15 @@ impl Studio {
                     ui.label("Profile name");
                     ui.text_edit_singleline(&mut self.name);
                     if ui.button("Recommended").clicked() {
-                        self.chosen = studio_tools::suggested(m);
+                        let all = self.catalog_supported.clone();
+                        self.chosen = if hybrid_layout::device(m, &self.name, &all, self.catalog_nav).is_ok() {
+                            all
+                        } else {
+                            studio_tools::suggested(m)
+                        };
+                    }
+                    if ui.button("All supported").clicked() {
+                        self.chosen = self.catalog_supported.clone();
                     }
                     if ui.button("Clear selection").clicked() {
                         self.chosen.fill(false);
@@ -5049,33 +5320,42 @@ impl Studio {
                     ui.text_edit_singleline(&mut self.command_query);
                 });
                 let count = self.chosen.iter().filter(|x| **x).count();
-                if ui
-                    .add_enabled(
-                        count > 0 && count <= 128 && m.source != "synthetic-demo",
-                        egui::Button::new(format!("Create device profile ({count} commands)")),
-                    )
-                    .clicked()
-                {
-                    let result = (|| {
-                        let records = m
-                            .commands
-                            .iter()
-                            .enumerate()
-                            .filter(|(j, _)| self.chosen.get(*j) == Some(&true))
-                            .map(|(_, v)| {
-                                let (kind, b) = encode(v)?;
-                                Ok((v["name"].as_str().unwrap_or("Command").into(), kind, b))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let mut p = Project::from_base(&layout::make_base(&self.name, &records)?)?;
-                        workspace::auto_map(&mut p, true)?;
-                        p.compile()?;
-                        Ok(p)
-                    })();
-                    if let Some(p) = self.report(result) {
-                        self.add_context(p, "Catalog device".into(), 3);
-                        self.status =
-                            "Created new profile. Review assignments before transfer.".into();
+                let supported = self.catalog_supported.iter().filter(|&&v| v).count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Navigation");
+                    ui.selectable_value(&mut self.catalog_nav, hybrid_layout::Navigation::Buttons, "Directional buttons");
+                    ui.selectable_value(&mut self.catalog_nav, hybrid_layout::Navigation::Gesture, "Gesture touchpad");
+                });
+                if !self.catalog_hybrid.as_ref().is_some_and(|p| p.matches(i, &self.name, &self.chosen, self.catalog_nav)) {
+                    self.catalog_hybrid = Some(CatalogHybrid::new(i, m, &self.name, &self.chosen, self.catalog_nav));
+                }
+                ui.label(format!("{count} of {supported} supported commands selected · {} catalog-only", m.commands.len().saturating_sub(supported)));
+                if count < supported {
+                    ui.colored_label(IRIS, format!("{} supported commands are not selected; they remain in the library.", supported - count));
+                }
+                let ready = match self.catalog_hybrid.as_ref().map(|p| &p.result) {
+                    Some(Ok(plan)) => {
+                        ui.label(plan.coverage.summary());
+                        ui.collapsing("Preview automatic layout", |ui| hybrid_overview(ui, plan));
+                        true
+                    }
+                    Some(Err(e)) => {
+                        if count > 0 { ui.colored_label(IRIS, e); }
+                        false
+                    }
+                    None => false,
+                };
+                if ui.add_enabled(ready, ui_skin::primary(ui, "plus", &format!("Create device profile ({count} commands)"))).clicked() {
+                    if let Some(Ok(plan)) = self.catalog_hybrid.as_ref().map(|p| &p.result) {
+                        let mut project = plan.project.clone();
+                        let summary = plan.coverage.summary();
+                        // The preview may be reused. Each committed profile
+                        // must nevertheless receive a distinct device identity.
+                        let result = project.fork_identity().map(|_| project);
+                        if let Some(project) = self.report(result) {
+                            self.add_context(project, "Catalog device".into(), 3);
+                            self.status = format!("Hybrid layout created: {summary}. Review before transfer.");
+                        }
                     }
                     return;
                 }
@@ -5295,9 +5575,9 @@ impl Studio {
                 self.project.base[40 + n] = a as u8;
             }
             if ui.button("Auto-map missing keys").clicked() {
-                let r = workspace::auto_map(&mut self.project, true);
+                let r = hybrid_layout::fill_missing(&mut self.project);
                 if let Some(n) = self.report(r) {
-                    self.status = format!("Mapped {n} previously unassigned controls");
+                    self.status = format!("Mapped {n} previously unassigned controls. Use Suggest layout to rebuild touchscreen coverage if desired.");
                 }
             }
             ui.collapsing("Navigation mappings", |ui| {
@@ -6087,8 +6367,9 @@ impl Studio {
             if let Some(i) = &self.info {
                 ui.label(RichText::new(format!("Firmware {}", i.version)).strong());
             } else {
-                ui.label("No verified connection. Select the PicoRem port and inspect.");
+                ui.label("No verified connection. Select the PicoRem port or Wi-Fi target and inspect.");
             }
+            ui.weak("Battery-powered PicoRem in deep sleep (RP2040 r0.20.1+) requires a physical button press before USB or Wi-Fi can respond.");
             if !self.wifi && !self.connection_error.is_empty() {
                 ui.collapsing("USB connection error details", |ui| {
                     ui.label(&self.connection_error);
@@ -6518,14 +6799,14 @@ impl Studio {
                 let read = self.remote.as_ref().and_then(|r| r.power.as_ref());
                 if let Some(p) = read {
                     ui.label(format!(
-                        "{} · generation {} · stage {}",
+                        "{} · generation {} · {}",
                         if p.persistent && !p.dirty {
                             "Saved in flash"
                         } else {
                             "Not saved or changes pending"
                         },
                         p.generation,
-                        p.stage
+                        device::PowerState::stage_label(p.stage)
                     ));
                 } else {
                     ui.label("Inspect PicoRem to load its saved settings before editing.");
@@ -6541,14 +6822,15 @@ impl Studio {
                     ui.horizontal_wrapped(|ui| {
                         for (label, v) in [
                             ("Dim (s)", &mut self.power.dim),
-                            ("Screen sleep (s)", &mut self.power.sleep),
-                            ("Low-power idle (s)", &mut self.power.idle),
+                            ("Light sleep (s)", &mut self.power.sleep),
+                            ("Deep sleep / idle (s)", &mut self.power.idle),
                         ] {
                             ui.label(label);
                             changed |= ui.add(egui::DragValue::new(v).range(0..=86400)).changed();
                         }
                     });
-                    ui.label("0 disables a timeout.");
+                    ui.weak("Timeouts are measured from the last local input; 0 disables that threshold. Factory defaults on r0.20.1+: dim 10 s, light sleep 30 s, deep sleep 60 s. Existing saved values are unchanged.");
+                    ui.weak("Light sleep: touch or button wake. Deep sleep on battery (r0.20.1+): physical button wake only, after pending operations finish. The modem manages its own power independently.");
                     if self.remote.as_ref().is_some_and(|r| r.runtime.is_some()) {
                         changed |= ui
                             .checkbox(&mut self.fixed_cpu, "Keep CPU at boot clock")
@@ -6840,6 +7122,7 @@ impl Studio {
                         });
                 }
             });
+        self.hybrid_preview_window(ctx);
         self.simulation_window(ctx);
         self.command_manager_window(ctx);
         if let Some(record) = self.record_details.clone() {
@@ -6943,6 +7226,199 @@ impl eframe::App for Studio {
         self.poll_catalog(ctx);
         self.draw_app(ctx);
         self.persist();
+    }
+}
+/// Read-only local preview; uses the exact project which will be created.
+fn hybrid_overview(ui: &mut egui::Ui, plan: &hybrid_layout::Plan) {
+    let p = &plan.project;
+    ui.label(format!("{} commands · {} / {} bytes", plan.coverage.commands, plan.coverage.bytes, layout::MAX));
+    if plan.coverage.aliases > 0 {
+        ui.weak("Identical command payloads share a control; all aliases are retained in Manage commands.");
+    }
+    if let Ok(info) = layout::base_info(&p.base) {
+        ui.horizontal_wrapped(|ui| {
+            for (n, key) in KEYS.iter().enumerate() {
+                if let Some(name) = info.names.get(p.base[40 + n] as usize) {
+                    ui.label(format!("{key}: {name}"));
+                }
+            }
+        });
+        // Show the real page geometry in miniature with the existing
+        // Graphite & Iris palette and the hardware's protected chrome.
+        egui::ScrollArea::horizontal().id_salt("hybrid-page-preview").show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                for page in &p.pages {
+                    ui.vertical(|ui| {
+                        ui.label(&page.name);
+                        profile_thumbnail(ui, p, page);
+                    });
+                }
+            });
+        });
+    }
+    ui.weak("All selected distinct commands are covered. Review or edit in Remote Designer before syncing.");
+}
+fn paint_profile_icon(project: &Project, p: &egui::Painter, id: u16, r: Rect, fg: Color32) {
+        if (1..=12).contains(&id) {
+            let offset = (id as usize - 1) * 392;
+            let a = &MASKS[offset..offset + 392];
+            let d = r.width() / 28.;
+            for y in 0..28 {
+                for x in 0..28 {
+                    let b = a[y * 14 + x / 2];
+                    let alpha = if x % 2 == 0 { b >> 4 } else { b & 15 };
+                    if alpha != 0 {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                r.min + Vec2::new(x as f32 * d, y as f32 * d),
+                                Vec2::splat(d + 0.25),
+                            ),
+                            0.,
+                            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), alpha * 17),
+                        );
+                    }
+                }
+            }
+        } else if id >= 0x8000 {
+            if let Some(a) = project.icons.get((id - 0x8000) as usize) {
+                let (w, h) = (a.w as usize, a.h as usize);
+                let d = (r.width() / w as f32).min(r.height() / h as f32);
+                for y in 0..h {
+                    for x in 0..w {
+                        let n = 2 * (y * w + x);
+                        if !a.mask
+                            || a.data[2 * w * h + y * w.div_ceil(8) + x / 8] & (0x80 >> (x % 8))
+                                != 0
+                        {
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    r.min + Vec2::new(x as f32 * d, y as f32 * d),
+                                    Vec2::splat(d + 0.25),
+                                ),
+                                0.,
+                                rgb(u16::from_le_bytes([a.data[n], a.data[n + 1]])),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+}
+/// Miniature stored layout. The wallpaper is installed independently.
+fn profile_thumbnail(ui: &mut egui::Ui, p: &Project, page: &Page) {
+    let scale = 0.50;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(240. * scale, 320. * scale), Sense::hover());
+    if !ui.is_rect_visible(r) { return; }
+    let paint = ui.painter_at(r);
+    paint.rect_filled(r, 3., Color32::from_rgb(15, 18, 24));
+    let at = |x: f32, y: f32| r.min + Vec2::new(x * scale, y * scale);
+    paint.rect_filled(Rect::from_min_max(r.min, at(240., 24.)), 0., SURFACE);
+    paint.rect_filled(Rect::from_min_max(at(0., 288.), r.max), 0., SURFACE);
+    paint.with_clip_rect(Rect::from_min_max(r.min, at(240.,24.))).text(at(5.,12.),Align2::LEFT_CENTER,&p.name,FontId::proportional(7.),TEXT);
+    paint.text(at(120.,304.),Align2::CENTER_CENTER,"Home    Prev    Next    All",FontId::proportional(7.),TEXT);
+    for interactive in [false,true] {
+        for w in page.widgets.iter().filter(|w| w.interactive()==interactive) {
+            let area = Rect::from_min_size(at(w.x as f32*8.,24.+w.y as f32*8.),Vec2::new(w.w as f32*8.*scale,w.h as f32*8.*scale));
+            let painter = paint.with_clip_rect(area);
+            painter.rect_filled(area,0.,rgb(w.bg));
+            if interactive { painter.rect_stroke(area,0.,Stroke::new(0.6,rgb(w.edge))); }
+            if w.kind==5 {
+                painter.line_segment([area.left_center(),area.right_center()],Stroke::new(0.6,rgb(w.edge)));
+                continue;
+            }
+            let label = match w.kind {
+                6=>if w.label.is_empty() {"--%".into()} else {format!("{}: --%",w.label)},
+                7=>if w.label.is_empty() {"Offline".into()} else {format!("{}: Offline",w.label)},
+                10 if w.label.is_empty() && w.icon==0=>"Touchpad".into(),
+                _=>w.label.clone(),
+            };
+            let fg=rgb(w.fg);
+            let font=FontId::proportional([6.5,8.5,9.5,13.][w.font.min(3) as usize]);
+            let mut center=area.center();
+            if w.icon!=0 {
+                let size=(area.height()-if label.is_empty(){2.}else{9.}).min(area.width()-2.).min(14.).max(0.);
+                if size>=3. {
+                    let point=if label.is_empty(){center}else{egui::pos2(center.x,area.top()+size/2.+1.)};
+                    paint_profile_icon(p,&painter,w.icon,Rect::from_center_size(point,Vec2::splat(size)),fg);
+                    if !label.is_empty(){center.y=area.bottom()-4.;}
+                }
+            }
+            if !label.is_empty() {
+                painter.text(center,Align2::CENTER_CENTER,label,font,fg);
+            }
+        }
+    }
+}
+fn change_rows_ui(ui: &mut egui::Ui, changes: &[profile_review::Change]) {
+    let unchanged=changes.iter().filter(|r|r.status=="Unchanged").count();
+    if changes.is_empty() {
+        ui.weak("No entries.");
+        return;
+    }
+    ui.weak(format!("{} changed · {unchanged} unchanged",changes.len()-unchanged));
+    for row in changes.iter().filter(|r|r.status!="Unchanged") {
+        ui.separator();
+        ui.label(RichText::new(format!("{} — {}",row.item,row.status)).strong());
+        ui.columns(2,|cols|{
+            cols[0].weak("Saved remote");
+            cols[0].label(row.before.as_deref().unwrap_or("—"));
+            cols[1].weak("Proposed");
+            cols[1].label(row.after.as_deref().unwrap_or("—"));
+        });
+    }
+}
+fn profile_details_ui(ui: &mut egui::Ui, details: &profile_review::Details) {
+    let old=details.installed.as_ref();
+    let next=&details.proposed;
+    ui.label(format!("Package size: {} → {} bytes · commands: {} → {} · pages: {} → {}",
+        old.map_or(0,|p|p.bytes),next.bytes,
+        old.map_or(0,|p|p.commands),next.commands,
+        old.map_or(0,|p|p.project.pages.len()),next.project.pages.len()));
+    if old.is_some_and(|p|p.legacy)||next.legacy {
+        ui.weak("Legacy PDP2/PDP3 screens are represented as reconstructed grids; original package bytes remain the authority for installation.");
+    }
+    let changed=details.pages.iter().filter(|p|p.change.status!="Unchanged").count();
+    egui::CollapsingHeader::new(format!("Touchscreen pages ({changed} changed)")).default_open(changed>0).show(ui,|ui|{
+        ui.weak("Compare pages by navigation order. Previews show the stored layout without the independently installed wallpaper.");
+        change_rows_ui(ui,&[details.profile_name.clone(),details.kind.clone(),details.initial.clone(),details.icons.clone()]);
+        for page in &details.pages {
+            ui.push_id(("page-diff",page.slot),|ui|{
+                let title=page.change.after.as_deref().or(page.change.before.as_deref()).unwrap_or("Page");
+                egui::CollapsingHeader::new(format!("Page {} · {title} — {}",page.slot+1,page.change.status))
+                    .default_open(page.slot==0 && page.change.status!="Unchanged").show(ui,|ui|{
+                    ui.horizontal_top(|ui|{
+                        ui.vertical(|ui|{
+                            ui.strong("Saved remote");
+                            if let Some((p,pg))=old.and_then(|s|s.project.pages.get(page.slot).map(|pg|(&s.project,pg))) {
+                                profile_thumbnail(ui,p,pg);
+                            } else { ui.weak("No page"); }
+                        });
+                        ui.vertical(|ui|{
+                            ui.strong("Proposed");
+                            if let Some(pg)=next.project.pages.get(page.slot) {
+                                profile_thumbnail(ui,&next.project,pg);
+                            } else { ui.weak("Page removed"); }
+                        });
+                    });
+                    change_rows_ui(ui,&page.widgets);
+                });
+            });
+        }
+    });
+    let n=details.commands.iter().filter(|c|c.status!="Unchanged").count();
+    egui::CollapsingHeader::new(format!("Command records ({n} changed)")).show(ui,|ui|{
+        ui.weak("Signal fingerprints distinguish same-named commands with different payloads. A changed position is reported even when a command has been moved.");
+        change_rows_ui(ui,&details.commands);
+    });
+    let n=details.navigation.iter().filter(|c|c.status!="Unchanged").count();
+    egui::CollapsingHeader::new(format!("Legacy navigation ({n} changed)")).show(ui,|ui|change_rows_ui(ui,&details.navigation));
+    if !details.start.is_empty() || !details.stop.is_empty(){
+        let n=details.start.iter().chain(&details.stop).filter(|c|c.status!="Unchanged").count();
+        egui::CollapsingHeader::new(format!("Activity sequences ({n} changed)")).default_open(n>0).show(ui,|ui|{
+            ui.strong("Start sequence");change_rows_ui(ui,&details.start);
+            ui.separator();
+            ui.strong("Stop sequence");change_rows_ui(ui,&details.stop);
+        });
     }
 }
 fn iris_fill(dark: bool) -> Color32 {

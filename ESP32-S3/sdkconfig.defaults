@@ -13,8 +13,8 @@ CONFIG_BT_NIMBLE_SM_LEGACY=y
 CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
-# Explicit application-controlled light sleep; do not use automatic peripheral power-down.
-CONFIG_PM_ENABLE=n
+# DFS enabled; application-controlled light sleep only (UART wake protocol).
+CONFIG_PM_ENABLE=y
 # Extra app room for both radio stacks, no OTA yet.
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP=n

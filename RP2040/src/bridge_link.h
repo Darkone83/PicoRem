@@ -27,6 +27,7 @@ typedef struct {
     uint32_t ext_features;
     prb_bond_t bonds[PRB_PEER_LIMIT];
     bool close_requested,studio_owner;
+    uint8_t close_attempts;uint32_t close_retry_at;
     uint32_t tx_bytes,rx_bytes,valid_replies,bulk_replies,uart_errors;
     /* Session-local timing of complete TCP UART request/ACK pairs, including
        firmware scheduling. The average is an EWMA, not network RTT. */
@@ -42,6 +43,18 @@ typedef struct {
     bool baud_done;
 
 } prb_link_t;
+/* Explicitly rejected shutdown may retry; a lost ACK is uncertain and
+ * never replayed. Modem's independent host-loss timer is the fallback. */
+static inline bool prb_shutdown_ok(const prb_link_t *l){
+    return l->online&&!l->pending&&l->reply_op==PRB_POWER&&l->reply_seq==l->seq&&
+        l->remote.result==PRB_OK&&
+        (l->remote.power==PRB_LIGHT_SLEEP||l->remote.power==PRB_STANDBY)&&
+        l->remote.wifi==PRB_OFF&&l->remote.ble==PRB_OFF&&l->remote.rgb==PRB_LED_OFF;
+}
+static inline bool prb_shutdown_retry(const prb_link_t *l){
+    return l->online&&!l->pending&&!l->timed_out&&l->reply_op==PRB_POWER&&
+        l->reply_seq==l->seq&&l->remote.result!=PRB_OK&&l->close_attempts<3u;
+}
 static inline bool prb_due(uint32_t now,uint32_t deadline){
     return (int32_t)(now-deadline)>=0;
 }

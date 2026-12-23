@@ -11,18 +11,19 @@ PicoRem is an open-source, offline-first universal remote designed around the Ra
 
 - Infrared command transmission, multiple device profiles and multi-device activities.
 - Customizable 240 × 320 touchscreen layouts on a strict 8 px grid, with firmware-managed navigation, built-in and custom icons, wallpapers, and directional swipe gestures.
-- Native Rust desktop application with dark and light themes, searchable local device catalogs, IR import, command editing, backups and profile recovery.
+- Native Rust desktop application with dark and light themes, searchable local device catalogs, IR import, command editing, automatic hybrid physical-key and touchscreen layout suggestions, detailed sync review, backups and profile recovery.
 - USB configuration and, with the ESP32-S3 modem, local Wi-Fi configuration, LAN discovery and wireless RP2040 firmware updates.
-- Configurable display brightness, sleep and idle behavior.
+- Configurable display brightness, light sleep and physical-button wake from deep sleep, with independent wireless modem power management.
+- Hardware-assisted IR transmission and display transfers for responsive touchscreen operation.
 
 ## Repository layout
 
 | Folder | Contents |
 | --- | --- |
 | [PCB](PCB/) | Gerbers, schematic, component BOM and board renders |
-| [RP2040](RP2040/) | Handheld firmware r0.19.0 — Pico SDK 2.3.1 |
-| [ESP32-S3](ESP32-S3/) | Wireless modem firmware v1.3 — ESP-IDF 5.5.5 |
-| [Studio](Studio/) | Native Rust Studio r0.5.0 and Windows build script |
+| [RP2040](RP2040/) | Handheld firmware r0.20.2 — Pico SDK 2.3.1 |
+| [ESP32-S3](ESP32-S3/) | Wireless modem firmware v1.4 — ESP-IDF 5.5.5 |
+| [Studio](Studio/) | Native Rust Studio r0.6.2 and Windows build script |
 | [docs](docs/) | Hardware requirements, architecture, setup and protocol references |
 | [third-party-licenses](third-party-licenses/) | Third-party notices and dependency license references |
 
@@ -35,6 +36,21 @@ PicoRem is an open-source, offline-first universal remote designed around the Ra
 - Optional ESP32-S3-Zero module for wireless connectivity (4 MiB flash).
 
 See the [PCB guide](PCB/README.md) for fabrication files, schematic, BOM and off-board hardware, and the [hardware requirements](docs/hardware.md) for display compatibility, ribbon handling and GPIO assignment.
+
+### Suggested battery sizes
+
+PicoRem uses a protected single-cell (1S) LiPo battery, nominally 3.7 V with a 4.2 V full-charge voltage. The current prototype uses a 703450 1200 mAh pack. Larger cells may be suitable for a custom enclosure.
+
+| Cell size | Nominal cell dimensions (T × W × L) | Example capacity | Fit consideration |
+| --- | --- | --- | --- |
+| 703450 | 7 × 34 × 50 mm | 1200 mAh | Current prototype |
+| [803450](https://www.fpbattery.com/wp-content/uploads/2024/04/fpbattery-803450-3.7V-1500mAh-Lithium-Polymer-Battery-Specification.pdf) | 8 × 34 × 50 mm | 1500 mAh | Same nominal footprint; 1 mm thicker |
+| [804060](https://www.dnkpower.com/wp-content/uploads/2023/11/DNK804060-3.7V-2000mAh-Lipo-Battery-Specification.pdf) | 8 × 40 × 60 mm | 2000 mAh | Intermediate capacity; requires extra width and length |
+| [785060](https://www.mouser.com/datasheet/2/737/785060_2500mAh_specification_sheet-932741.pdf) | 7.8 × 50 × 60 mm | 2500 mAh | Larger enclosure option; check side clearance carefully |
+
+These are suggested sizes, not confirmed drop-in replacements. Dimensions and capacities vary by manufacturer. Protection circuitry, tabs and leads can increase the finished pack dimensions. Allow additional clearance for the enclosure, components, wiring and normal cell expansion; do not compress the pouch or place it against sharp edges or hot components.
+
+Verify the exact battery dimensions, protection circuitry, 2-pin 1.0 mm connector compatibility and polarity before installation. Confirm that the board's configured TP4056 charging current is within the selected battery's specifications. Do not substitute multi-cell packs or high-voltage LiPo cells requiring a different charging voltage.
 
 ## Getting started
 

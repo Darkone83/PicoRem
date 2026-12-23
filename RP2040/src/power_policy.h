@@ -28,7 +28,7 @@ static inline bool pr_power_deep_due(const pr_power_policy_t *p,uint32_t elapsed
     return p->idle_s&&elapsed_ms/1000u>=p->idle_s;
 }
 static inline pr_power_policy_t pr_policy_default(void){
-    return (pr_power_policy_t){.brightness=60,.dim_s=30,.sleep_s=60,.idle_s=300};
+    return (pr_power_policy_t){.brightness=60,.dim_s=10,.sleep_s=30,.idle_s=60};
 }
 static inline bool pr_policy_valid(const pr_power_policy_t *p){
     if(p->brightness<10||p->brightness>100)return false;

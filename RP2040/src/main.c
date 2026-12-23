@@ -66,6 +66,7 @@ static bool update_connecting,update_owned_lan;
 static prm_parser_t lan_parser;
 #include "power_storage.h"
 #include "runtime_clock.h"
+#include "battery_sampler.h"
 #include "wallpaper_storage.h"
 #include "pico/stdio.h"
 #include "usb_log.h"
@@ -80,6 +81,13 @@ static pr_wall_directory_t wall_store;
 static pr_wall_upload_t wall_upload;
 static uint32_t last_input;
 static bool manual_sleep,remote_control;
+static bool deep_draining,dormant_fault;
+static uint32_t deep_retry_at,lan_last_use,lan_observed_completed,lan_observed_failed;
+static uint32_t touch_poll_irq;
+static bool touch_result_pending;
+static touch_sample_t touch_cached;
+static touch_result_t touch_cached_result;
+static uint32_t touch_cached_irq,touch_poll_epoch,touch_cached_epoch;
 static uint16_t route_inhibit;
 static bool route_enabled_before=true;
 static bool settings_save_pending;
@@ -109,6 +117,7 @@ static uint32_t ui_epoch;
 static unsigned consecutive_io_errors;
 static battery_filter_t power_filter;
 static ir_hw_state_t ir_hardware;
+static uint32_t ui_loop_max_us,ui_loop_over_25ms;
 static uint32_t rx_last_draw;
 static void rx_stop(void);
 static void rx_start(void);
@@ -126,7 +135,8 @@ static void probe_flash(void) {
     physical_bytes=pr_jedec_capacity(jedec[0],jedec[1],jedec[2]);
 }
 static void report(void) {
-    printf("\nPicoRem RC2 r0.19.0 / dual-core TCP bridge / Studio LAN / diagnostics / SDK 2.3.1 standard Pico\n");
+    printf("\nPicoRem RC2 r0.20.2 / dual-core TCP bridge / Studio LAN / diagnostics / SDK 2.3.1 standard Pico\n");
+    printf("Modem shutdown retries=%lu unconfirmed=%lu\n",(unsigned long)prb_shutdown_retries,(unsigned long)prb_shutdown_unconfirmed);
     printf("JEDEC: %02X %02X %02X; capacity: %" PRIu32 " bytes\n",(unsigned)jedec[0],(unsigned)jedec[1],(unsigned)jedec[2],physical_bytes);
     printf("Expected W25Q128 (16 MiB): %s\n",jedec[0]==0xEF && jedec[1]==0x40 && physical_bytes==PR_FLASH_BYTES?"MATCH":"CHECK DEVICE");
     for (unsigned i=0;i<PR_PARTITION_COUNT;i++) {
@@ -151,7 +161,9 @@ static void report(void) {
            (unsigned)state.battery.mv,state.battery.confirmed?"confirmed":"unconfirmed",
            battery_charge_text(&state.battery));
     printf("CPU: %lu kHz / %lu kHz | scaling %s | power state %s | low entries %lu\n",(unsigned long)(state.cpu.current_hz/1000u),(unsigned long)(state.cpu.boot_hz/1000u),state.cpu.available?(state.prefs.cpu_fixed?"fixed":"auto"):"unavailable",pr_power_state_text(state.screen_stage),(unsigned long)state.cpu.low_entries);
-    printf("Dormant: %lu returns; last wake %s; status %u\n",(unsigned long)state.dormant.entries,pr_dormant_wake_text(state.dormant.last_wake),(unsigned)state.dormant.status);
+    printf("IR PIO completions %lu, legacy %lu, timeouts %lu; LCD DMA %lu transfers, %lu errors\n",(unsigned long)ir_hardware.async_frames,(unsigned long)ir_hardware.fallback_frames,(unsigned long)ir_hardware.timeouts,(unsigned long)display_dma_transfers(),(unsigned long)display_dma_errors());
+    printf("Application loop max %lu us / over 25 ms %lu\n",(unsigned long)ui_loop_max_us,(unsigned long)ui_loop_over_25ms);
+    printf("Dormant: %lu returns; last wake %s; status %u (%s)\n",(unsigned long)state.dormant.entries,pr_dormant_wake_text(state.dormant.last_wake),(unsigned)state.dormant.status,pr_dormant_status_text(state.dormant.status));
     const prb_link_t *link=&state.wireless;
     printf("LAN: baud=%lu TCP RTT last/avg/max=%lu/%lu/%lu ms; frame CRC=%lu format=%lu gap=%lu; timeouts=%lu\n",
         (unsigned long)prb_current_baud(link),(unsigned long)link->tcp_last_ms,
@@ -176,13 +188,34 @@ static uint32_t now_ms(void) {
 }
 /* ADC3 is dedicated to the battery divider. Use the SDK register definitions
  * rather than adding a new hardware_adc link target; CMake stays unchanged. */
-static bool adc_ready(void) {
-    uint64_t start=time_us_64();
-    while(!(adc_hw->cs&ADC_CS_READY_BITS)) {
-        if(time_us_64()-start>=2000u) return false;
-        tight_loop_contents();
-    }
+static pr_adc_batch_t adc_batch;
+static bool adc_active,adc_converting;
+static uint32_t adc_deadline;
+static void power_adc_start(void){
+    adc_batch.count=0;adc_active=true;adc_converting=false;
+    adc_hw->cs=ADC_CS_EN_BITS|(3u<<ADC_CS_AINSEL_LSB);
+    adc_deadline=time_us_32()+2000u;
+}
+static bool power_adc_finish(bool valid){
+    adc_hw->cs=3u<<ADC_CS_AINSEL_LSB;
+    adc_active=false;adc_converting=false;
+    battery_sample(&state.battery,&power_filter,valid,valid?adc_batch.sample[4]:0);
     return true;
+}
+static bool power_adc_service(void){
+    if(!adc_active)return false;
+    if(!(adc_hw->cs&ADC_CS_READY_BITS)){
+        if((int32_t)(time_us_32()-adc_deadline)>=0)return power_adc_finish(false);
+        return false;
+    }
+    if(adc_converting){
+        if(adc_hw->cs&ADC_CS_ERR_BITS)return power_adc_finish(false);
+        if(pr_adc_batch_feed(&adc_batch,(uint16_t)(adc_hw->result&ADC_RESULT_BITS)))
+            return power_adc_finish(true);
+    }
+    adc_converting=true;hw_set_bits(&adc_hw->cs,ADC_CS_START_ONCE_BITS);
+    adc_deadline=time_us_32()+2000u;
+    return false;
 }
 static void power_hw_init(void) {
     const unsigned inputs[]={20,22,25};
@@ -212,30 +245,11 @@ static void power_read_pins(void) {
     battery_pins(&state.battery,&power_filter,bits);
     battery_usb_sof(&state.battery,&power_filter,(uint16_t)usb_hw->sof_rd,now_ms());
 }
-static bool adc_once(uint16_t *raw) {
-    if(!adc_ready()) return false;
-    hw_set_bits(&adc_hw->cs,ADC_CS_START_ONCE_BITS);
-    if(!adc_ready() || (adc_hw->cs&ADC_CS_ERR_BITS)) return false;
-    *raw=(uint16_t)(adc_hw->result&ADC_RESULT_BITS);
-    return true;
-}
+/* Boot, explicit battery refresh and dormant wake retain a fresh result.
+ * A periodic batch already in progress is completed, not restarted mid-conversion. */
 static void power_read_adc(void) {
-    uint16_t sample[9],discard;
-    adc_hw->cs=ADC_CS_EN_BITS|(3u<<ADC_CS_AINSEL_LSB);
-    // Discard first conversion, then median over nine measurements.
-    if(!adc_once(&discard)) {
-        adc_hw->cs=3u<<ADC_CS_AINSEL_LSB;battery_sample(&state.battery,&power_filter,false,0); return;
-    }
-    for(unsigned i=0;i<9;++i) {
-        if(!adc_once(&sample[i])) {
-            adc_hw->cs=3u<<ADC_CS_AINSEL_LSB;battery_sample(&state.battery,&power_filter,false,0); return;
-        }
-        for(unsigned j=i;j>0 && sample[j]<sample[j-1];--j) {
-            uint16_t t=sample[j];sample[j]=sample[j-1];sample[j-1]=t;
-        }
-    }
-    adc_hw->cs=3u<<ADC_CS_AINSEL_LSB;
-    battery_sample(&state.battery,&power_filter,true,sample[4]);
+    if(!adc_active)power_adc_start();
+    while(adc_active){(void)power_adc_service();if(adc_active)sleep_us(20);}
 }
 static void settings_dirty(void);
 static void toggle_cell(void) {
@@ -249,12 +263,14 @@ static void toggle_cell(void) {
 /* A touch wake is consumed only if the panel was asleep. An idle/dim
  * screen handles the original tap; physical keys retain normal routing. */
 static void power_cpu_set(bool reduced){
+    if(ir_hardware.running||touch_poll_busy())return; /* PIO and I2C depend on clk_sys. */
     if(pr_cpu_hw_apply(&state.cpu,reduced)){
         touch_clock_changed();display_clock_changed();
         status_dirty=true;
     }
 }
-static void power_cpu_boost(void){power_cpu_set(false);}
+static pr_cpu_gate_t cpu_gate;
+static void power_cpu_boost(void){cpu_gate.quiet=false;power_cpu_set(false);}
 static bool power_wake(uint32_t now,bool redraw){
     power_cpu_boost();
     bool slept=state.screen_stage>=PR_POWER_LIGHT_SLEEP;
@@ -264,7 +280,7 @@ static bool power_wake(uint32_t now,bool redraw){
         if(!slept)display_brightness(pr_policy_level(&state.policy,state.screen_stage));
         return false;
     }
-    last_input=now;manual_sleep=false;
+    last_input=now;manual_sleep=false;deep_draining=false;dormant_fault=false;deep_retry_at=0;
     if(slept){
         dormant_touch_guard=state.touch_ready;contact_blocked=state.touch_ready;
         display_sleep(false);
@@ -272,6 +288,7 @@ static bool power_wake(uint32_t now,bool redraw){
         state.screen_stage=PR_POWER_ACTIVE;
         if(redraw)diag_ui_open(diag_ui_page(),&state);
     }else state.screen_stage=PR_POWER_ACTIVE;
+    if(slept)display_flush(); /* Restore page before illuminating it. */
     display_brightness(state.policy.brightness);
     if(slept)last_input=now_ms();
     return slept;
@@ -287,26 +304,36 @@ static bool power_hold(void){
        Network, transfers, activities and OTA keep the MCU awake separately. */
     return state.rx_probe.active||pr_blaster_running(&state.blaster)||
         (p==UI_UPDATE&&(update_connecting||pr_update_active(&fw_update)||fw_install_pending))||
-        p==UI_TOUCH||p==UI_MATRIX||p==UI_DISPLAY||p==UI_COLOR||
-        p==UI_IR||p==UI_DIAGNOSTICS||
-        p==UI_SYSTEM||p==UI_POWER||p==UI_BATTERY_CAL||p==UI_USB||
         (p==UI_BLUETOOTH&&state.wireless.enabled&&(bt_intent||bt_bonds.action||
             state.wireless.remote.ble==PRB_ADVERTISING||state.wireless.remote.ble==PRB_SCANNING||
             state.wireless.remote.ble==PRB_STARTING||state.wireless.remote.ble==PRB_CONNECTING));
 }
-static bool power_service_busy(uint32_t now){
-    return pr_update_active(&fw_update)||pr_lan_requested(&lan_session)||pr_lan_busy(&lan_session)||control_macro.active||radio_route.active||state.battery.usb_sof_active||pr_usb_text_mode||
+/* Radio presence / USB SOF prevent dormant entry, but are not themselves
+ * CPU work. Core 1 keeps the UART and listener alive at either sys divider. */
+static bool power_work_busy_ex(uint32_t now,bool poll){
+    const prb_link_t *l=&state.wireless;
+    bool request=l->pending&&l->op!=PRB_STATUS&&l->op!=PRB_INFO&&l->op!=PRB_DETAIL&&(l->op!=PRB_TCP_IO||web_service.id);
+    return ir_hardware.running||display_busy()||(poll&&(touch_poll_busy()||touch_result_pending))||update_connecting||fw_install_pending||pr_update_active(&fw_update)||
+        pr_lan_busy(&lan_session)||web_service.id||request||l->queued_op||prb_baud_busy(l)||control_macro.active||radio_route.active||
         (usb_activity_seen&&(uint32_t)(now-last_usb_activity)<2000u)||
-        studio_parser.used||studio_wireless||state.wireless.enabled||
+        studio_parser.used||studio_parser.deferred||studio_wireless||
         profile_upload.active||wall_upload.active||state.activity_running||
         state.rx_probe.active||key_repeat.count||key_repeat.inflight||
         state.down||(state.keys.raw&KEY_VALID_MASK)||(state.keys.stable&KEY_VALID_MASK)||power_hold();
 }
+static bool power_work_busy(uint32_t now){return power_work_busy_ex(now,true);}
+static bool power_service_busy(uint32_t now){
+    return power_work_busy(now)||adc_active||touch_result_pending||state.battery.usb_sof_active||
+        state.wireless.enabled||pr_lan_requested(&lan_session);
+}
 static void power_cpu_tick(uint32_t now){
-    bool busy=power_service_busy(now);
-    power_cpu_set(pr_cpu_want_reduce(state.screen_stage,state.prefs.cpu_fixed,busy));
+    /* Brief IRQ-driven touch/ADC polls should not toggle the clock every
+     * interval. I2C/PIO cannot change divider in flight (power_cpu_set). */
+    bool busy=power_work_busy_ex(now,false);
+    power_cpu_set(pr_cpu_gate_reduce(&cpu_gate,state.screen_stage,state.prefs.cpu_fixed,busy,now));
 }
 static void power_tick(uint32_t now){
+    if(touch_result_pending)return; /* let a captured input win over sleep */
     if(power_hold()&&state.screen_stage<PR_POWER_LIGHT_SLEEP){
         if(state.screen_stage!=PR_POWER_ACTIVE)power_wake(now,true);
         last_input=now;return;
@@ -323,11 +350,13 @@ static void power_tick(uint32_t now){
     if(state.screen_stage>=PR_POWER_LIGHT_SLEEP&&next<PR_POWER_LIGHT_SLEEP)next=state.screen_stage;
     if(next==state.screen_stage)return;
     if(next>=PR_POWER_LIGHT_SLEEP&&state.screen_stage<PR_POWER_LIGHT_SLEEP){
+        if(ir_hardware.running)return;
         /* Sleep Now is invoked from the still-held touch. Do not let
            that same contact immediately wake the device. */
         bool held=state.down;
         state.down=false;control_gesture.active=false;pdp4_input_cancel(&layout_contact);brightness_drag=false;storage_dragging=false;
         contact_blocked=held;dormant_touch_guard=held;dormant_touch_at=now;
+        touch_result_pending=false;touch_poll_cancel();
         display_sleep(true);
     }
     state.screen_stage=next;status_dirty=true;
@@ -358,11 +387,15 @@ static void brightness_set(unsigned level){
     power_policy_changed(true);
 }
 static bool power_commit_busy(void){
-    return update_connecting||pr_update_active(&fw_update)||control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running||state.rx_probe.active||pr_blaster_running(&state.blaster);
+    return ir_hardware.running||update_connecting||pr_update_active(&fw_update)||control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running||state.rx_probe.active||pr_blaster_running(&state.blaster);
 }
 static void power_save_local(void){
     power_cpu_boost();settings_save_pending=false;
-    uint16_t r=power_commit_busy()?PRM_BUSY:pr_cfg_save(&power_store,&state.policy,&state.prefs);
+    uint16_t r=PRM_BUSY;
+    if(!power_commit_busy()&&!touch_poll_busy()&&pr_net_local_flash_begin()){
+        r=pr_cfg_save(&power_store,&state.policy,&state.prefs);
+        pr_net_local_flash_end();
+    }
     state.policy_notice=r==PRM_OK?1u:r==PRM_BUSY?4u:3u;
     if(r==PRM_BUSY){settings_save_pending=true;settings_save_due=now_ms()+1500u;}
     state.policy_dirty=!pr_policy_equal(&state.policy,&power_store.saved);
@@ -436,6 +469,7 @@ static void update_cancel_local(uint32_t now){
 }
 static void activity_sync(void);
 static void route_reset(void){
+    ir_hw_forget(&ir_hardware,PR_IR_OWNER_KEY);
     pdp4_input_cancel(&layout_contact);
     pr_macro_cancel(&control_macro);
     pr_route_cancel(&radio_route);state.profile_radio_busy=false;
@@ -446,7 +480,7 @@ static void route_reset(void){
 static void route_page_change(ui_page_t before,ui_page_t after){
     if(before!=after){
         ++ui_epoch;if(before==UI_UPDATE)update_cancel_local(now_ms());
-        if(before==UI_IR_BLASTER){pr_blaster_stop(&state.blaster);last_input=now_ms();}
+        if(before==UI_IR_BLASTER){ir_hw_forget(&ir_hardware,PR_IR_OWNER_BLASTER);pr_blaster_stop(&state.blaster);last_input=now_ms();}
     }
     if(pr_ui_routes_keys(before)!=pr_ui_routes_keys(after)){
         route_reset();route_enabled_before=pr_ui_routes_keys(after);
@@ -461,7 +495,7 @@ static void active_remember(void){
 }
 static void active_changed(void){
     ++ui_epoch;
-    route_reset();if(activity.running)pr_activity_cancel(&activity);state.activity_running=false;state.profile_dispatch_valid=false;
+    route_reset();if(activity.running){ir_hw_forget(&ir_hardware,PR_IR_OWNER_ACTIVITY);pr_activity_cancel(&activity);}state.activity_running=false;state.profile_dispatch_valid=false;
     state.profile_tx_status=IR_IDLE;state.profile_sent=0;state.activity_step=0;
     active_remember();activity_sync();
 }
@@ -528,7 +562,7 @@ static void rx_stop(void){
     diag_ui_rx_probe(&state);
 }
 static bool rx_can_start(void){
-    return !state.rx_probe.active&&diag_ui_page()==UI_IR&&state.touch_ready&&
+    return !ir_hardware.running&&!state.rx_probe.active&&diag_ui_page()==UI_IR&&state.touch_ready&&
        !pr_update_active(&fw_update)&&!pr_blaster_running(&state.blaster)&&
        !profile_upload.active&&!wall_upload.active&&!state.activity_running&&!radio_route.active&&!control_macro.active;
 }
@@ -607,12 +641,7 @@ static void rx_dump(void){
 }
 /* Only an explicit validated request may transmit. No automatic TX at boot.
  * RX stays off; active IRQ capture gets BUSY rather than a hidden mode change. */
-static uint16_t studio_transmit(const ir_code_t *code,void *ctx) {
-    if(pr_update_active(&fw_update)||pr_blaster_running(&state.blaster))return PRM_BUSY;
-    (void)ctx;
-    if(state.rx_probe.active||profile_upload.active||wall_upload.active||state.activity_running)return PRM_BUSY;
-    if(!ir_wave_safe(code))return PRM_BAD_ARGUMENT;
-    ir_status_t r=ir_hw_send(&ir_hardware,code,IR_REPLAY_SENT);
+static uint16_t studio_tx_result(const ir_code_t *code,ir_status_t r){
     state.studio_tx_status=r;
     if(r==IR_REPLAY_SENT){
         studio_code=*code;state.studio_code_valid=true;
@@ -622,11 +651,35 @@ static uint16_t studio_transmit(const ir_code_t *code,void *ctx) {
     if(diag_ui_page()==UI_USB)diag_ui_studio_replay(&state);
     return r==IR_REPLAY_SENT?PRM_OK:(r==IR_TX_COOLDOWN?PRM_BUSY:PRM_BAD_ARGUMENT);
 }
+static bool studio_tx_blocked(void){
+    return pr_update_active(&fw_update)||pr_blaster_running(&state.blaster)||
+        state.rx_probe.active||profile_upload.active||wall_upload.active||state.activity_running;
+}
+static uint16_t studio_transmit(const ir_code_t *code,void *ctx) {
+    (void)ctx;
+    if(ir_hardware.running||ir_hardware.complete||studio_tx_blocked())return PRM_BUSY;
+    if(!ir_wave_safe(code))return PRM_BAD_ARGUMENT;
+    power_cpu_boost();
+    return studio_tx_result(code,ir_hw_send(&ir_hardware,code,IR_REPLAY_SENT));
+}
+/* USB request is kept in the PRM parser until PIO completion. The wire
+ * status, request ID, and duplicate suppression stay exactly the same. */
+static uint16_t studio_usb_transmit(const ir_code_t *code,void *ctx){
+    (void)ctx;
+    if(!ir_hw_owned(&ir_hardware,PR_IR_OWNER_USB)){
+        if(ir_hardware.running||ir_hardware.complete||studio_tx_blocked())return PRM_BUSY;
+        if(!ir_wave_safe(code))return PRM_BAD_ARGUMENT;
+        power_cpu_boost();
+    }
+    ir_status_t r=ir_hw_send_async(&ir_hardware,code,IR_REPLAY_SENT,false,PR_IR_OWNER_USB,0);
+    if(r==IR_TX_COOLDOWN&&ir_hw_owned(&ir_hardware,PR_IR_OWNER_USB))return PRM_DEFERRED;
+    return studio_tx_result(code,r);
+}
 /* Each profile is independently journaled; UI selection does not emit IR.
  * All UI and storage operations stay on core 0. No flash writes by TX. */
 static void profile_upload_changed(void) {
     bool syncing=profile_upload.active||wall_upload.active;
-    if(syncing){pr_key_repeat_cancel(&key_repeat);layout_contact.invalid=true;}
+    if(syncing){ir_hw_forget(&ir_hardware,PR_IR_OWNER_KEY);pr_key_repeat_cancel(&key_repeat);layout_contact.invalid=true;}
     if(state.profile_uploading!=syncing||state.wallpaper_uploading!=wall_upload.active){
         state.profile_uploading=syncing;state.wallpaper_uploading=wall_upload.active;
         diag_ui_profile_refresh(&state,false);
@@ -820,7 +873,7 @@ static uint16_t profile_commit(const pdp_view_t *candidate,uint8_t *out,size_t *
     state.profile=&profile_store.view;state.profile_persistent=profile_store.persistent;
     if(!had_active&&state.prefs.active_known)pdp_store_deselect(&profile_store);
     else if(profile_store.committed==profile_store.dir.selected){
-        ++ui_epoch;route_reset();state.activity_running=false;state.profile_dispatch_valid=false;state.profile_tx_status=IR_IDLE;state.profile_sent=0;state.activity_step=0;
+        ++ui_epoch;route_reset();ir_hw_forget(&ir_hardware,PR_IR_OWNER_ACTIVITY);state.activity_running=false;state.profile_dispatch_valid=false;state.profile_tx_status=IR_IDLE;state.profile_sent=0;state.activity_step=0;
         if(!had_active)active_remember();
     }
     state.profile_uploading=false;activity_sync();
@@ -971,12 +1024,13 @@ static uint16_t profile_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,ui
     }
     profile_upload_changed();return status;
 }
-static ir_status_t command_dispatch(const pdp_view_t *v,unsigned index,uint32_t now,bool repeat){
+static ir_status_t command_dispatch(const pdp_view_t *v,unsigned index,uint32_t now,bool repeat,unsigned owner){
     if(pr_blaster_running(&state.blaster))return IR_TX_ERROR;
+    if(ir_hardware.running&&!ir_hw_owned(&ir_hardware,owner))return IR_TX_COOLDOWN;
     const uint8_t *payload;size_t n;unsigned type=pdp_route(v,index,&payload,&n);
     if(type==PDP_ROUTE_IR){
         static ir_code_t code;if(!pdp_code(v,index,&code))return IR_NO_CODE;
-        power_cpu_boost();return ir_hw_send_repeat(&ir_hardware,&code,IR_REPLAY_SENT,repeat);
+        power_cpu_boost();return ir_hw_send_async(&ir_hardware,&code,IR_REPLAY_SENT,repeat,owner,index);
     }
     if(type!=PDP_ROUTE_UDP&&type!=PDP_ROUTE_BLE)return IR_NO_CODE;
     if(studio_wireless||bt_intent||bt_bonds.action||diag_ui_page()==UI_BLUETOOTH||diag_ui_page()==UI_WIRELESS)return IR_TX_ERROR;
@@ -999,10 +1053,10 @@ static ir_status_t profile_send(unsigned index,uint8_t input_slot,bool quiet_coo
         if(key_repeat.inflight_repeat){pr_key_hold_clear(&key_repeat);return IR_REPLAY_SENT;}
         unsigned child;uint32_t now=now_ms();
         if(!pr_macro_next(&control_macro,v,index,now,&child))result=IR_TX_COOLDOWN;
-        else {ir_status_t leaf=command_dispatch(v,child,now,false);result=pr_macro_result(&control_macro,v,now_ms(),leaf);}
+        else {ir_status_t leaf=command_dispatch(v,child,now,false,PR_IR_OWNER_KEY);result=pr_macro_result(&control_macro,v,now_ms(),leaf);}
         if(result!=IR_TX_COOLDOWN&&input_slot<PDP_KEY_COUNT&&key_repeat.key==(uint16_t)(1u<<input_slot))pr_key_hold_clear(&key_repeat);
     }else result=command_dispatch(v,index,now_ms(),key_repeat.inflight_repeat||
-        (input_slot==PR_KEY_TOUCH&&key_repeat.count&&key_repeat.queue[key_repeat.head].touch_repeat));
+        (input_slot==PR_KEY_TOUCH&&key_repeat.count&&key_repeat.queue[key_repeat.head].touch_repeat),PR_IR_OWNER_KEY);
     state.profile_radio_busy=radio_route.active;
     /* A held key waiting for the global hardware cooldown must not cause
      * continuous redraws or be recorded as another successful send. */
@@ -1024,6 +1078,7 @@ static void activity_sync(void){
     state.activity_stopping=activity.stopping;state.activity_failed=activity.failed;
 }
 static void activity_stop_pending(void){
+    ir_hw_forget(&ir_hardware,PR_IR_OWNER_ACTIVITY);
     pr_route_cancel(&radio_route);state.profile_radio_busy=false;pr_activity_cancel(&activity);activity_sync();
 }
 static void activity_start_slot(unsigned slot,bool end,uint32_t now){
@@ -1053,7 +1108,7 @@ static void activity_update(uint32_t now){
         if(key_repeat.count||key_repeat.inflight)return;
         const pdp_view_t *v=NULL;unsigned index=0;
         if(pr_activity_next(&activity,&profile_store.dir,now,&v,&index)){
-            ir_status_t result=command_dispatch(v,index,now,false);
+            ir_status_t result=command_dispatch(v,index,now,false,PR_IR_OWNER_ACTIVITY);
             if(result==IR_TX_COOLDOWN){activity_sync();if(stopping!=state.activity_stopping)diag_ui_profile_refresh(&state,false);return;}
             state.profile_last=(uint16_t)index;state.profile_tx_status=result;
             if(result==IR_REPLAY_SENT)++state.profile_sent;
@@ -1083,7 +1138,7 @@ static size_t lan_rpc(const uint8_t *buf,size_t n,uint8_t *out,uint32_t now){
 }
 static void lan_diagnostics(char *out,size_t n,uint32_t now){
     const prb_link_t *l=&state.wireless;
-    snprintf(out,n,"{\"System\":{\"firmware\":\"0.19.0\",\"transport_core\":1,\"uptime_ms\":%lu,\"flash_bytes\":%lu,\"flash_ok\":%s,\"jedec\":\"%02X %02X %02X\"},"
+    snprintf(out,n,"{\"System\":{\"firmware\":\"0.20.2\",\"transport_core\":1,\"uptime_ms\":%lu,\"flash_bytes\":%lu,\"flash_ok\":%s,\"jedec\":\"%02X %02X %02X\"},"
         "\"Power\":{\"battery_mv\":%u,\"battery_adc_valid\":%s,\"battery_estimate_valid\":%s,\"battery_percent\":%u,\"usb_power\":%s,\"brightness\":%u,\"screen_stage\":%u,\"power_state\":\"%s\",\"dormant_entries\":%lu,\"dormant_status\":%u,\"last_dormant_wake\":%u,\"idle_timeout_s\":%lu,\"idle_after_s\":%lu,\"light_sleep_after_s\":%lu,\"deep_sleep_after_s\":%lu},"
         "\"Input\":{\"touch_ready\":%s,\"touch_irq\":%lu,\"touch_errors\":%lu,\"key_raw_mask\":%u,\"key_stable_mask\":%u},"
         "\"IR\":{\"commands_sent\":%lu,\"raw_probe_active\":%s,\"raw_rising_edges\":%lu,\"raw_falling_edges\":%lu},"
@@ -1108,7 +1163,7 @@ static void lan_diagnostics(char *out,size_t n,uint32_t now){
         profile_store.available?"true":"false",wall_store.available?"true":"false",pr_update_name(fw_update.state));
 }
 static void studio_service(void){
-    prm_context_t ctx=studio_context();
+    prm_context_t ctx=studio_context();ctx.transmit=studio_usb_transmit;
     uint8_t response[PRM_REPLY_MAX];
     /* Binary protocol only: never route payload bytes into legacy shortcuts. */
     remote_control=true;
@@ -1116,18 +1171,20 @@ static void studio_service(void){
         uint32_t now=now_ms();
         size_t n=prm_next(&studio_parser,now,&ctx,response);
         if(n){(void)stdio_put_string((const char*)response,(int)n,false,false);continue;}
+        if(studio_parser.deferred)break;
         int c=getchar_timeout_us(0);
         if(c<0)break;
         usb_activity_seen=true;last_usb_activity=now;power_cpu_boost();
         n=prm_feed(&studio_parser,(uint8_t)c,now,&ctx,response);
         if(n)(void)stdio_put_string((const char*)response,(int)n,false,false);
+        if(studio_parser.deferred)break;
     }
     remote_control=false;
 }
 static void studio_toggle_usb(void){
     // Explicit local-only control. Discard pending stream bytes before switching.
     for(unsigned i=0;i<PRM_MAX_FRAME&&getchar_timeout_us(0)>=0;++i){}
-    studio_parser.used=0;profile_upload.active=false;wall_upload.active=false;state.layout_candidate=NULL;state.layout_candidate_len=0;profile_upload_changed();
+    ir_hw_forget(&ir_hardware,PR_IR_OWNER_USB);studio_parser.used=0;studio_parser.deferred=false;profile_upload.active=false;wall_upload.active=false;state.layout_candidate=NULL;state.layout_candidate_len=0;profile_upload_changed();
     pr_usb_text_mode=!pr_usb_text_mode;state.usb_text_mode=pr_usb_text_mode;
     if(pr_usb_text_mode)puts("PicoRem text diagnostics; switch back on USB page for Studio.");
     show_page(UI_USB);
@@ -1161,9 +1218,9 @@ static uint16_t matrix_raw(void) {
     }
     return mask;
 }
-static void matrix_update(uint32_t now) {
+static void matrix_update_raw(uint32_t now,uint16_t sampled) {
     // Track the real matrix everywhere; only normal UI pages may route IR.
-    key_debounce(&state.keys,matrix_raw(),now);
+    key_debounce(&state.keys,sampled,now);
     bool page_routes=pr_ui_routes_keys(diag_ui_page());
     if(page_routes!=route_enabled_before){
         route_reset();route_enabled_before=page_routes;
@@ -1174,8 +1231,8 @@ static void matrix_update(uint32_t now) {
             (unsigned)state.keys.presses,(unsigned)state.keys.releases,
             (unsigned)state.keys.stable,key_passed(&state.keys),
             state.keys.stable&0x8000u?" SPARE ACTIVE":"");
-        last_user_input=now;
-        if(state.keys.presses)power_wake(now,true);
+        if((state.keys.presses|state.keys.releases)&KEY_VALID_MASK)last_user_input=now;
+        if(state.keys.presses&KEY_VALID_MASK)power_wake(now,true);
         diag_ui_keys(&state);
     }
     uint16_t presses=(uint16_t)(state.keys.presses&~route_inhibit&KEY_VALID_MASK);
@@ -1188,10 +1245,11 @@ static void matrix_update(uint32_t now) {
         activity_stop_pending();state.activity_step=0;
         diag_ui_profile_feedback(&state);
     }
-    if(!radio_route.active&&(!state.down||layout_contact.invalid||!layout_contact.active))pr_key_drop_touch_repeat(&key_repeat);
+    if(!radio_route.active&&!ir_hw_owned(&ir_hardware,PR_IR_OWNER_KEY)&&(!state.down||layout_contact.invalid||!layout_contact.active))pr_key_drop_touch_repeat(&key_repeat);
     unsigned index=pr_key_repeat_scan(&key_repeat,(uint16_t)(state.keys.raw&~route_inhibit),
         (uint16_t)(state.keys.stable&~route_inhibit),presses,profile_store.view.keys,allowed,now);
     if(!allowed){
+        ir_hw_forget(&ir_hardware,PR_IR_OWNER_KEY);
         pr_macro_cancel(&control_macro);
         if(!state.activity_running)pr_route_cancel(&radio_route);
         if(page_routes&&state.keys.presses&&profile_store.view.count){
@@ -1223,7 +1281,7 @@ static void matrix_update(uint32_t now) {
         uint8_t slot=key_repeat.inflight_repeat?(uint8_t)__builtin_ctz((unsigned)key_repeat.key):key_repeat.queue[key_repeat.head].slot;
         ir_status_t result=profile_send(index,slot,quiet);
         /* A radio repeat already dispatched must drain even if the key is released. */
-        if(result==IR_TX_COOLDOWN&&radio_route.active&&key_repeat.inflight_repeat)pr_key_repeat_pin_pending(&key_repeat,slot);
+        if(result==IR_TX_COOLDOWN&&(radio_route.active||ir_hw_owned(&ir_hardware,PR_IR_OWNER_KEY))&&key_repeat.inflight_repeat)pr_key_repeat_pin_pending(&key_repeat,slot);
         pr_key_repeat_result(&key_repeat,result,now_ms());
         if(slot==PR_KEY_TOUCH&&layout_contact.active&&layout_contact.held&&
            index==prm_get16(layout_contact.record+6)&&result!=IR_TX_COOLDOWN){
@@ -1249,7 +1307,9 @@ static void matrix_update(uint32_t now) {
         }
     }
 }
+static void matrix_update(uint32_t now){matrix_update_raw(now,matrix_raw());}
 static void reset_keys(void) {
+    ir_hw_forget(&ir_hardware,PR_IR_OWNER_KEY);
     pr_key_repeat_cancel(&key_repeat);
     key_reset_coverage(&state.keys);
     diag_ui_keys(&state);
@@ -1369,7 +1429,7 @@ static void profile_control_release(uint32_t now){
             status_dirty=true;
         }
         pdp4_input_cancel(&layout_contact);
-        if(!radio_route.active)pr_key_drop_touch_repeat(&key_repeat);
+        if(!radio_route.active&&!ir_hw_owned(&ir_hardware,PR_IR_OWNER_KEY))pr_key_drop_touch_repeat(&key_repeat);
         return;
     }
     if(gesture_page==UI_STORAGE&&g.active){
@@ -1438,24 +1498,21 @@ static bool blaster_conflict(void){
         key_repeat.count||key_repeat.inflight;
 }
 static ir_status_t blaster_send(const ir_code_t *code,void *ctx){
-    (void)ctx;power_cpu_boost();return ir_hw_send(&ir_hardware,code,IR_REPLAY_SENT);
+    (void)ctx;power_cpu_boost();return ir_hw_send_async(&ir_hardware,code,IR_REPLAY_SENT,false,PR_IR_OWNER_BLASTER,state.blaster.processed);
 }
 static uint32_t blaster_clock(void *ctx){(void)ctx;return now_ms();}
 static void blaster_tick(uint32_t now){
-    if(!pr_blaster_running(&state.blaster))return;
+    if(!pr_blaster_running(&state.blaster)){ir_hw_forget(&ir_hardware,PR_IR_OWNER_BLASTER);return;}
     if(diag_ui_page()!=UI_IR_BLASTER||!state.touch_ready||state.screen_stage>=PR_POWER_LIGHT_SLEEP||blaster_conflict()){
-        pr_blaster_stop(&state.blaster);status_dirty=true;
+        ir_hw_forget(&ir_hardware,PR_IR_OWNER_BLASTER);pr_blaster_stop(&state.blaster);status_dirty=true;
     }else{
         static ir_code_t scratch;
         if(pr_blaster_step(&state.blaster,now,&scratch,blaster_send,blaster_clock,NULL))status_dirty=true;
     }
     if(!pr_blaster_running(&state.blaster))last_input=now_ms();
 }
-static void update_touch(uint32_t now) {
+static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sample,uint32_t irq) {
     if(!state.touch_ready||!pr_power_touch_enabled(state.screen_stage))return;
-    touch_sample_t sample;
-    touch_result_t result=touch_read(&sample);
-    uint32_t irq=touch_irq_count();
     if (irq!=state.irq_count) {
         state.irq_count=irq;
         status_dirty=true;
@@ -1592,7 +1649,7 @@ static void update_touch(uint32_t now) {
             else if(action==UI_ACTION_BLASTER_START){
                 if(blaster_conflict())state.blaster.status=PR_BLASTER_BUSY;
                 else pr_blaster_start(&state.blaster,now);
-            }else if(action==UI_ACTION_BLASTER_STOP)pr_blaster_stop(&state.blaster);
+            }else if(action==UI_ACTION_BLASTER_STOP){ir_hw_forget(&ir_hardware,PR_IR_OWNER_BLASTER);pr_blaster_stop(&state.blaster);}
             last_input=now;status_dirty=true;return;
         }
         if(action==UI_ACTION_ACTIVITY_END){contact_blocked=true;activity_end_global(now);return;}
@@ -1891,58 +1948,134 @@ static void update_touch(uint32_t now) {
     if((first || moved) && before==UI_TOUCH) diag_ui_mark(state.x,state.y);
 }
 
-/* At the deep-sleep threshold, stop oscillator clocks rather
- * than polling. No dormant entry on USB/charge, active wireless, outstanding
- * writes, IR activity or unresolved input. Current clock tree is checked
- * before moving to the dormant source. */
+/* A USB host (including suspended hosts/power-only chargers) must not be
+ * disconnected by the timer. A fitted-cell preference is not a hardware
+ * signal; only stable no-VBUS/charge pins and no USB SOF establish battery. */
+static bool power_battery_only(void){
+    return battery_usb_state(&state.battery)==PR_USB_BATTERY&&
+        state.battery.raw_pins==0u&&gpio_get(25)&&gpio_get(20)&&gpio_get(22);
+}
+/* Called with the network lease held. Preserve active TCP requests and
+ * profile/wallpaper/firmware uploads. An idle listener is not a perpetual
+ * power lock; send the existing WIFI_OFF then allow normal modem close.
+ * A 15-second quiet interval also protects multi-request Studio reads. */
+static void power_lan_idle_tick(uint32_t now,bool lan){
+    if(web_service.id||web_service.completed!=lan_observed_completed||
+       web_service.failed!=lan_observed_failed||studio_wireless||
+       profile_upload.active||wall_upload.active||pr_update_active(&fw_update)){
+        lan_last_use=now;
+        lan_observed_completed=web_service.completed;lan_observed_failed=web_service.failed;
+    }
+    if(state.screen_stage!=PR_POWER_LIGHT_SLEEP||!power_battery_only()||
+       !pr_power_deep_due(&state.policy,now-last_input)){
+        deep_draining=false;return;
+    }
+    if(studio_wireless||update_connecting||fw_install_pending||pr_update_active(&fw_update)||
+       radio_route.active||radio_lease_valid||profile_upload.active||wall_upload.active||
+       web_service.id||bt_intent||bt_bonds.action||state.activity_running||
+       (uint32_t)(now-lan_last_use)<15000u)return;
+    if(lan_session.stage==PR_LAN_READY||lan_session.stage==PR_LAN_JOIN||
+       lan_session.stage==PR_LAN_LISTEN||lan_session.stage==PR_LAN_RECOVER||
+       (lan&&lan_session.stage!=PR_LAN_STOP&&!deep_draining)){
+        deep_draining=true;lan_access_key=0;pr_lan_stop(&lan_session,now);
+        network_ui_sync();status_dirty=true;
+    }
+}
 static bool power_dormant_tick(uint32_t now){
     if(state.screen_stage!=PR_POWER_LIGHT_SLEEP||!pr_power_deep_due(&state.policy,now-last_input))return false;
-    bool battery_only=state.battery.confirmed&&battery_usb_state(&state.battery)==PR_USB_BATTERY&&
-        state.battery.raw_pins==0u&&gpio_get(25)&&gpio_get(20)&&gpio_get(22);
+    if(dormant_fault)return false;
+    if(deep_retry_at&&(int32_t)(now-deep_retry_at)<0)return false;
+    deep_retry_at=0;
+    bool battery_only=power_battery_only();
+    bool keys=(((state.keys.raw|state.keys.stable)&KEY_VALID_MASK)!=0u);
     bool busy=power_service_busy(now)||settings_save_pending||radio_lease_valid||
-        bt_intent||bt_bonds.action||control_gesture.active||
-        (state.touch_ready&&dormant_touch_guard);
-    state.dormant.status=pr_dormant_eligible(pr_dormant_hw_supported(&state.cpu),
-        battery_only,busy,state.keys.raw||state.keys.stable);
+        bt_intent||bt_bonds.action||control_gesture.active||layout_contact.active;
+    state.dormant.status=pr_dormant_eligible(pr_dormant_hw_supported(&state.cpu),battery_only,busy,keys);
+    if(battery_only&&state.dormant.status==PR_DORMANT_BUSY){
+        if(settings_save_pending)state.dormant.status=PR_DORMANT_STORAGE;
+        else if(state.wireless.enabled||pr_lan_requested(&lan_session)||pr_lan_busy(&lan_session))
+            state.dormant.status=PR_DORMANT_MODEM;
+        else if(keys)state.dormant.status=PR_DORMANT_INPUT;
+    }
     if(state.dormant.status!=PR_DORMANT_READY)return false;
-    /* Full system clock before transition; do not redraw sleeping display. */
+    /* Test the physical wake circuit before resetting a peripheral. The
+     * unused 16th software bit must not hold the device awake, but a
+     * genuinely stuck column cannot safely be armed as a wake input. */
+    if(!pr_dormant_columns_clear()){
+        state.dormant.status=PR_DORMANT_INPUT;deep_retry_at=now+1000u;return false;
+    }
     power_cpu_boost();
+    if(!pr_net_dormant_begin()){
+        state.dormant.status=PR_DORMANT_MODEM;return false;
+    }
+    /* No display or UART traffic survives this point. Release I2C and hold
+     * touch reset. Both processors, PLLs and system timer stop in dormant.
+     * ADC has already been disabled by power_read_adc; IR/DMAs are idle. */
+    bool was_touch_ready=state.touch_ready;
+    display_touch_reset();touch_suspend();
+    state.touch_ready=false;touch_result_pending=false;
     uint8_t wake=0;
-    pr_net_dormant_begin();
-    /* LCD is already asleep with backlight low and SPI off. There is
-     * no switched LCD VCC on this PCB. The touch IRQ is not a dormant
-     * wake source; oscillator/clock gating stops both cores and I2C. */
     state.screen_stage=PR_POWER_DEEP_SLEEP;
     bool entered=pr_dormant_hw_wait(&state.cpu,&wake);
     state.screen_stage=PR_POWER_LIGHT_SLEEP;
     pr_net_dormant_end();
     if(entered){
         ++state.dormant.entries;state.dormant.last_wake=wake;
-        touch_clock_changed();display_clock_changed();
-    }else if(!wake){
-        state.dormant.status=PR_DORMANT_UNSUPPORTED;return false;
+        state.dormant.status=PR_DORMANT_READY;
+    }else{
+        state.dormant.status=(wake&PR_WAKE_USB)?PR_DORMANT_USB:
+            (wake&PR_WAKE_KEY)?PR_DORMANT_INPUT:PR_DORMANT_UNSUPPORTED;
+        if(!wake)dormant_fault=true; /* Do not repeatedly reset the peripherals on a clock fault. */
+        deep_retry_at=now_ms()+3000u;
     }
+    /* Capture a still-held physical key before the controller reset
+     * sequence. A very short/released press wakes only; never invent a
+     * command from an ambiguous column. Keep the first key on the normal
+     * dispatch path, after touch reset is released. */
+    uint16_t raw=0;
     if(wake&PR_WAKE_KEY){
-        /* A column cannot identify a key. Scan the restored matrix and
-         * debounce a still-held press BEFORE the 140 ms LCD wake delay.
-         * A released/ambiguous tap wakes only; never invent a command. */
         uint32_t key_at=now_ms();
-        uint16_t raw=matrix_raw();
-        if(raw){key_debounce(&state.keys,raw,key_at);sleep_ms(KEY_DEBOUNCE_MS);matrix_update(now_ms());}
+        raw=matrix_raw()&KEY_VALID_MASK;
+        if(raw){
+            key_debounce(&state.keys,raw,key_at);
+            sleep_ms(KEY_DEBOUNCE_MS);
+            raw&=matrix_raw()&KEY_VALID_MASK;
+        }
     }
-    power_read_pins();power_read_adc();
-    /* USB insertion wakes the MCU for charging/Studio, not the panel.
-       A short matrix pulse may already be released: still wake the LCD. */
+    touch_resume();
+    state.touch_ready=was_touch_ready;
+    state.irq_count=touch_irq_count();consecutive_io_errors=0;touch_empty_reports=0;
+    display_clock_changed();
     if(wake&PR_WAKE_KEY){
+        if(raw)matrix_update_raw(now_ms(),raw);
         if(state.screen_stage>=PR_POWER_LIGHT_SLEEP)power_wake(now_ms(),true);
         last_user_input=now_ms();
     }
-    if(entered&&!(wake&PR_WAKE_KEY)&&state.touch_ready){
-        dormant_touch_guard=true;contact_blocked=true;
-    }
-    if(dormant_touch_guard)dormant_touch_at=now_ms();
-    status_dirty=true;
+    power_read_pins();power_read_adc();
+    dormant_touch_guard=state.touch_ready;contact_blocked=state.touch_ready;
+    dormant_touch_at=now_ms();status_dirty=true;
     return true;
+}
+
+/* Drawing is synchronous at the UI layer; hardware must not wait behind
+ * its DMA queue. Only service hardware here, never dispatch/redraw from
+ * inside a renderer. The main loop consumes the captured touch report. */
+static void ui_hardware_pump(void){
+    ir_hw_service(&ir_hardware);
+    if(!touch_result_pending&&touch_poll_service(&touch_cached,&touch_cached_result)){
+        touch_cached_irq=touch_poll_irq;touch_cached_epoch=touch_poll_epoch;touch_result_pending=true;
+    }
+}
+static void ui_touch_dispatch(uint32_t *last_keys){
+    ui_hardware_pump();
+    if(!touch_result_pending)return;
+    touch_sample_t sample=touch_cached;touch_result_t result=touch_cached_result;
+    uint32_t irq=touch_cached_irq;touch_result_pending=false;
+    if(touch_cached_epoch!=ui_epoch)return;
+    bool pad_before=layout_pad_active();
+    unsigned queued_before=key_repeat.count;
+    update_touch(now_ms(),result,sample,irq);
+    (void)layout_pad_dispatch_new(pad_before,queued_before,last_keys);
 }
 
 int main(void) {
@@ -1989,9 +2122,15 @@ int main(void) {
     pr_net_start();
     report();
     uint32_t last_report=now_ms(), last_poll=last_report, last_ui=last_report;
+    last_input=last_report;lan_last_use=last_report;deep_retry_at=0;
     uint32_t last_keys=last_report,last_pins=last_report,last_adc=last_report;
+    display_set_wait_hook(ui_hardware_pump);
     while (true) {
+        uint32_t loop_started=time_us_32();
+        ir_hw_service(&ir_hardware);display_service();
+        if(display_take_fault()&&state.screen_stage<PR_POWER_LIGHT_SLEEP)diag_ui_open(diag_ui_page(),&state);
         pr_net_refresh();
+        ui_touch_dispatch(&last_keys);
         pdp_expire(&profile_upload,now_ms());pr_wall_expire(&wall_upload,now_ms());profile_upload_changed();
         rx_update(now_ms());
         if(!pr_usb_text_mode)studio_service();
@@ -2036,7 +2175,8 @@ int main(void) {
         if(studio_wireless&&(uint32_t)(now-studio_wireless_at)>30000u)studio_wireless=false;
         bool lan=wl->online&&wl->remote.wifi==PRB_CONNECTED&&wl->detail.lan_seconds;
         if(radio_lease_valid&&(uint32_t)(now-radio_lease)>=PR_ROUTE_LEASE_MS)radio_lease_valid=false;
-        bool wanted=pr_lan_busy(&lan_session)||lan_session.stage==PR_LAN_READY||pr_update_active(&fw_update)||radio_route.active||radio_lease_valid||studio_wireless||lan||((bt_open||diag_ui_page()==UI_WIRELESS)&&state.screen_stage<PR_POWER_LIGHT_SLEEP);
+        power_lan_idle_tick(now,lan);
+        bool wanted=pr_lan_busy(&lan_session)||lan_session.stage==PR_LAN_READY||pr_update_active(&fw_update)||radio_route.active||radio_lease_valid||studio_wireless||(lan&&!deep_draining)||((bt_open||diag_ui_page()==UI_WIRELESS)&&state.screen_stage<PR_POWER_LIGHT_SLEEP);
         if((radio_route.active||pr_lan_busy(&lan_session))&&!wl->enabled&&lan_session.stage!=PR_LAN_STOP)prb_hw_open(wl,now);
 #if defined(PICO_RP2040) && PICO_RP2040
         /* The worker consumes UART responses; compare against the last
@@ -2071,8 +2211,8 @@ int main(void) {
             }
         }
         pr_net_end();
-        if(wifi_verified&&!power_commit_busy()){
-            uint16_t r=network_save(&wifi_candidate);
+        if(wifi_verified&&!power_commit_busy()&&!touch_poll_busy()&&pr_net_local_flash_begin()){
+            uint16_t r=network_save(&wifi_candidate);pr_net_local_flash_end();
             if(r!=PRM_BUSY){wifi_verified=false;wifi_candidate_acked=false;memset(&wifi_candidate,0,sizeof wifi_candidate);}
         }
         pr_net_begin();
@@ -2087,7 +2227,7 @@ int main(void) {
             else pr_lan_tick(&lan_session,wl,&wifi_session,now);
         }
         if(old_lan!=lan_session.stage){
-            if(lan_session.stage==PR_LAN_READY){if(!lan_access_key)lan_access_key=update_token(now);memset(&lan_parser,0,sizeof lan_parser);}
+            if(lan_session.stage==PR_LAN_READY){lan_last_use=now;if(!lan_access_key)lan_access_key=update_token(now);memset(&lan_parser,0,sizeof lan_parser);}
             else if(!pr_lan_requested(&lan_session))lan_access_key=0;
             network_ui_sync();status_dirty=true;
         }
@@ -2145,7 +2285,7 @@ int main(void) {
         if(wl->enabled&&wl->pending&&wl->op==PRB_TCP_IO)prb_hw_tx_service(wl,now_ms());
         pr_net_end();
 #endif
-        if(update_job_can_run()){
+        if(update_job_can_run()&&!ir_hardware.running){
             power_read_pins();
             if(pr_update_check_session(&fw_update,battery_usb_present(&state.battery),
                     lan_session.stage==PR_LAN_FAILED||lan_session.stage==PR_LAN_IDLE||lan_session.stage==PR_LAN_STOP,now_ms())){
@@ -2160,7 +2300,7 @@ int main(void) {
                 fw_install_pending=false;network_ui_sync();status_dirty=true;
             }else if((uint32_t)(now-fw_install_at)>=PR_UPDATE_DRAIN_MS){
                 fw_install_pending=false;pr_update_fail(&fw_update,"install_drain_timeout");network_ui_sync();status_dirty=true;
-            }else if(!web_service.id&&!wl->pending&&!wl->tcp_reply_ready&&(uint32_t)(now-fw_install_at)>=500u){
+            }else if(!ir_hardware.running&&!web_service.id&&!wl->pending&&!wl->tcp_reply_ready&&(uint32_t)(now-fw_install_at)>=500u){
                 /* Refresh the physical power observation immediately before
                    the final image verification and irreversible APP write. */
                 power_read_pins();
@@ -2185,24 +2325,16 @@ int main(void) {
             if(state.update_power!=battery_usb_present(&state.battery)){network_ui_sync();status_dirty=true;}
             if(state.screen_stage<PR_POWER_LIGHT_SLEEP)diag_ui_power(&state);
         }
-        if((uint32_t)(now-last_adc)>=pr_power_adc_period(state.screen_stage,power_service_busy(now))) {
+        if(!adc_active&&(uint32_t)(now-last_adc)>=pr_power_adc_period(state.screen_stage,power_work_busy(now))) {
             last_adc=now;
-            power_read_adc();
-            if(state.screen_stage<PR_POWER_LIGHT_SLEEP)diag_ui_power(&state);
+            power_adc_start();
         }
+        if(power_adc_service()&&state.screen_stage<PR_POWER_LIGHT_SLEEP)diag_ui_power(&state);
         now=now_ms();
-        // Poll even if IRQ does not work, but count falling edges for testing.
-        uint32_t touch_elapsed=now-last_poll;
-        bool touch_edge=state.touch_ready&&touch_irq_count()!=state.irq_count;
-        bool touch_low=state.touch_ready&&pr_power_touch_enabled(state.screen_stage)&&!gpio_get(19);
-        if (pr_power_touch_enabled(state.screen_stage)&&((touch_edge&&touch_elapsed>=3u)||(touch_low&&touch_elapsed>=8u)||
-            touch_elapsed>=(state.down?8u:pr_power_touch_period(state.screen_stage)))) {
-            last_poll=now;
-            bool pad_before=layout_pad_active();
-            unsigned queued_before=key_repeat.count;
-            update_touch(now);
-            (void)layout_pad_dispatch_new(pad_before,queued_before,&last_keys);
-        }
+        /* Pump the hardware I2C FIFO even while IR PIO/DMA is running.
+         * Retain interrupt priority and a periodic fallback. Snapshot the
+         * IRQ counter on START so an edge during a report is not lost. */
+        ui_touch_dispatch(&last_keys);
         activity_update(now_ms());
         blaster_tick(now_ms());
         settings_autosave(now_ms());
@@ -2213,6 +2345,7 @@ int main(void) {
             diag_ui_status(&state);
             status_dirty=false;
         }
+        display_service();ir_hw_service(&ir_hardware);
         power_tick(now_ms());
         if(power_dormant_tick(now_ms())){
             /* The RP2040 timer pauses while dormant. Rebase periodic
@@ -2220,11 +2353,24 @@ int main(void) {
             last_keys=last_poll=last_pins=last_adc=last_ui=now_ms();
             continue;
         }
+        now=now_ms();
+        uint32_t touch_elapsed=now-last_poll;
+        bool touch_edge=state.touch_ready&&touch_irq_count()!=state.irq_count;
+        bool touch_low=state.touch_ready&&!gpio_get(19);
+        if(state.touch_ready&&!touch_result_pending&&!touch_poll_busy()&&pr_power_touch_enabled(state.screen_stage)&&
+           ((touch_edge&&touch_elapsed>=3u)||(touch_low&&touch_elapsed>=8u)||
+            touch_elapsed>=(state.down?8u:pr_power_touch_period(state.screen_stage)))){
+            last_poll=now;touch_poll_irq=touch_irq_count();touch_poll_epoch=ui_epoch;
+            (void)touch_poll_start();
+        }
         power_cpu_tick(now_ms());
         if (pr_usb_text_mode && !state.rx_probe.active && (uint32_t)(now-last_report)>=5000u) {
             last_report=now;
             report();
         }
-        sleep_us(pr_power_wait_us(state.screen_stage,power_service_busy(now_ms())));
+        uint32_t loop_elapsed=time_us_32()-loop_started;
+        if(loop_elapsed>ui_loop_max_us)ui_loop_max_us=loop_elapsed;
+        if(loop_elapsed>25000u)++ui_loop_over_25ms;
+        sleep_us(pr_power_wait_us(state.screen_stage,power_work_busy(now_ms())||adc_active));
     }
 }

@@ -86,11 +86,14 @@
 #define PRM_BUSY 5u
 #define PRM_BAD_STATE 8u
 #define PRM_BAD_VERSION 10u
+/* Internal only; never encoded on the wire. The frame remains in the
+ * USB parser until the existing transmit ACK can report completion. */
+#define PRM_DEFERRED UINT16_MAX
 typedef struct {
     uint8_t buf[PRM_MAX_FRAME];
     size_t used;
     uint32_t last_ms,ok,crc_errors,format_errors,timeouts;
-    bool last_tx_valid;
+    bool last_tx_valid,deferred;
     uint32_t last_tx_id,last_tx_crc,last_tx_ms;
     uint16_t last_tx_status;
 } prm_parser_t;
@@ -117,7 +120,7 @@ static inline bool prm_lan_frame(const uint8_t *b,size_t n){
         prm_get32(b+12)==n-20u&&prm_get32(b+n-4)==prm_crc32(b,n-4)&&!(b[5]>=PRM_BRIDGE_OPEN&&b[5]<=PRM_WIFI_CONFIG);
 }
 static inline void prm_discard(prm_parser_t *p,size_t n){p->used-=n;memmove(p->buf,p->buf+n,p->used);}
-static inline void prm_expire(prm_parser_t *p,uint32_t now){if(p->used&&(uint32_t)(now-p->last_ms)>=1000u){p->used=0;++p->timeouts;}}
+static inline void prm_expire(prm_parser_t *p,uint32_t now){if(p->used&&!p->deferred&&(uint32_t)(now-p->last_ms)>=1000u){p->used=0;++p->timeouts;}}
 /* <IHH> carrier, count, format. Format 0 = uint16 timings (legacy),
  * 1 = uint32 explicit packet train, 2/3 = RC5/RC6 pair of uint16 waves
  * (first timings, uint16 alternate count, alternate timings).
@@ -187,6 +190,7 @@ static inline size_t prm_reply(prm_parser_t *p,uint32_t now,const prm_context_t 
                 status=(p->last_tx_crc==crc)?p->last_tx_status:PRM_BAD_ARGUMENT;
             else{
                 status=ctx->transmit?ctx->transmit(&code,ctx->ctx):PRM_BAD_STATE;
+                if(status==PRM_DEFERRED){p->deferred=true;return 0;}
                 p->last_tx_valid=true;p->last_tx_id=id;p->last_tx_crc=crc;
                 p->last_tx_ms=now;p->last_tx_status=status;
             }
@@ -198,7 +202,7 @@ static inline size_t prm_reply(prm_parser_t *p,uint32_t now,const prm_context_t 
     } else if(op==PRM_GET_INFO||op==PRM_GET_PARTITIONS||op==PRM_GET_STATUS||op==PRM_GET_BATTERY){
         if(len)status=PRM_BAD_ARGUMENT;
         else if(op==PRM_GET_INFO){
-            const uint16_t a[]={1,1,0,0,18,1,1,1};
+            const uint16_t a[]={1,1,0,0,20,2,1,1};
             const uint32_t b32[]={PRM_CAP_INSPECT|PRM_CAP_TX|PRM_CAP_BATTERY|ctx->profile_caps,16777216u,270336u,PRM_MAX_PAYLOAD};
             for(unsigned i=0;i<8;++i,n+=2)prm_put16(d+n,a[i]);
             for(unsigned i=0;i<4;++i,n+=4)prm_put32(d+n,b32[i]);
@@ -233,7 +237,9 @@ static inline size_t prm_next(prm_parser_t *p,uint32_t now,const prm_context_t *
         if(len>PRM_MAX_PAYLOAD||!id||(flags&1u)){++p->format_errors;prm_discard(p,1);continue;}
         size_t total=20u+len;if(p->used<total)return 0;
         if(prm_crc32(p->buf,total-4)!=prm_get32(p->buf+total-4)){++p->crc_errors;prm_discard(p,1);continue;}
-        ++p->ok;size_t n=prm_reply(p,now,ctx,out);prm_discard(p,total);return n;
+        ++p->ok;size_t n=prm_reply(p,now,ctx,out);
+        if(!n){--p->ok;return 0;}
+        p->deferred=false;prm_discard(p,total);return n;
     }
 }
 static inline size_t prm_feed(prm_parser_t *p,uint8_t byte,uint32_t now,const prm_context_t *ctx,uint8_t out[PRM_REPLY_MAX]){

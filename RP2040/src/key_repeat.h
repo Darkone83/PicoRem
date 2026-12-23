@@ -13,7 +13,7 @@
 #define PR_REPEAT_COOLDOWN_RETRY_MS 5u
 #define PR_KEY_QUEUE_CAPACITY 32u
 #define PR_KEY_TOUCH 255u
-typedef struct {uint8_t command,slot;bool touch_repeat;} pr_key_event_t;
+typedef struct {uint8_t command,slot;bool touch_repeat,physical_repeat;} pr_key_event_t;
 typedef struct {
     pr_key_event_t queue[PR_KEY_QUEUE_CAPACITY];
     uint8_t head,count,command,unmapped_slot;
@@ -86,8 +86,10 @@ static inline unsigned pr_key_repeat_scan(pr_key_repeat_t *r,uint16_t raw,
  * logical command into the FIFO so release/new key cannot abandon its ACK.
  * Repeats are only dispatched when the FIFO is empty. */
 static inline void pr_key_repeat_pin_pending(pr_key_repeat_t *r,uint8_t slot){
-    if(r->inflight&&r->inflight_repeat&&!r->count&&pr_key_enqueue(r,r->command,slot))
+    if(r->inflight&&r->inflight_repeat&&!r->count&&pr_key_enqueue(r,r->command,slot)){
+        r->queue[r->head].physical_repeat=true;
         r->inflight_repeat=false;
+    }
 }
 static inline void pr_key_repeat_result(pr_key_repeat_t *r,ir_status_t status,uint32_t finished) {
     if(!r->inflight)return;
@@ -105,7 +107,7 @@ static inline void pr_key_repeat_result(pr_key_repeat_t *r,ir_status_t status,ui
     pr_key_event_t event=r->queue[r->head];
     r->head=(uint8_t)((r->head+1u)%PR_KEY_QUEUE_CAPACITY);r->count--;
     if(event.slot<PDP_KEY_COUNT&&r->key==(uint16_t)(1u<<event.slot)&&r->command==event.command){
-        if(status==IR_REPLAY_SENT){r->sent=true;r->due=finished+PR_REPEAT_INITIAL_MS;}
+        if(status==IR_REPLAY_SENT){r->sent=true;r->due=finished+(event.physical_repeat?PR_REPEAT_INTERVAL_MS:PR_REPEAT_INITIAL_MS);}
         else pr_key_hold_clear(r);
     }
 }

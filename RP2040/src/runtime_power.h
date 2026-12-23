@@ -17,6 +17,18 @@ static inline bool pr_cpu_can_scale(uint32_t boot_hz){
 static inline bool pr_cpu_want_reduce(pr_screen_stage_t screen,bool fixed,bool busy){
     return !fixed&&!busy&&screen>=PR_POWER_IDLE;
 }
+/* Require a genuine quiet interval before reducing the shared system clock.
+ * Boost immediately for work; retain the old fixed-clock preference. */
+#define PR_CPU_QUIET_MS 100u
+typedef struct { bool quiet; uint32_t since; } pr_cpu_gate_t;
+static inline bool pr_cpu_gate_reduce(pr_cpu_gate_t *g,pr_screen_stage_t screen,bool fixed,bool busy,uint32_t now){
+    if(!pr_cpu_want_reduce(screen,fixed,busy)){g->quiet=false;return false;}
+    if(!g->quiet){g->quiet=true;g->since=now;}
+    return (uint32_t)(now-g->since)>=PR_CPU_QUIET_MS;
+}
+/* Keep the network worker's wire service deadline short while a frame is
+ * in flight. An armed listener without data needs only a bounded idle tick. */
+static inline uint32_t pr_net_wait_us(bool work){return work?200u:1000u;}
 static inline uint32_t pr_power_key_period(pr_screen_stage_t screen){
     return screen>=PR_POWER_LIGHT_SLEEP?10u:5u;
 }

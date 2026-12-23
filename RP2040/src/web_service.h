@@ -266,7 +266,7 @@ static inline void pr_web_overview(pr_web_t *w,const pr_web_status_t *s){
     "/'>PicoRem</a><nav aria-label='Main navigation'><a href='/' aria-current='page'>Overview</a><a href="
     "'/diagnostics'>Diagnostics</a><a href='/update'>Firmware update</a></nav></div></header><main><span "
     "class='badge'>Wi-Fi connected</span><h1>Device overview</h1><p>RP2040 &middot; ESP32 bridge<br><smal"
-    "l>Firmware 0.19.0</small></p><div class='grid'><section><h2>Battery</h2><div class='metric'>%s</div>"
+    "l>Firmware 0.20.2</small></p><div class='grid'><section><h2>Battery</h2><div class='metric'>%s</div>"
     "%s<small>%s</small><dl><dt>Screen brightness</dt><dd>%u%%</dd></dl></section><section><h2>Device hea"
     "lth</h2><dl><dt>Flash storage</dt><dd class='%s'>%s</dd><dt>Touch screen</dt><dd class='%s'>%s</dd><"
     "dt>IR commands sent</dt><dd>%lu</dd></dl></section><section><h2>Wireless bridge</h2><dl><dt>UART spe"
@@ -318,7 +318,7 @@ static inline void pr_web_route(pr_web_t *w,const pr_web_status_t *s){
     }
     if(pr_web_eq(path,n,"/favicon.ico")){pr_web_response(w,204,"No Content","image/x-icon","");return;}
     if(pr_web_eq(path,n,"/api/discover")){
-        pr_web_response(w,200,"OK","application/json",s->management_key?"{\"device\":\"PicoRem\",\"protocol\":\"PRM1\",\"lan_rpc\":true,\"firmware\":\"0.19.0\"}":"{\"device\":\"PicoRem\",\"lan_rpc\":false}");return;
+        pr_web_response(w,200,"OK","application/json",s->management_key?"{\"device\":\"PicoRem\",\"protocol\":\"PRM1\",\"lan_rpc\":true,\"firmware\":\"0.20.2\"}":"{\"device\":\"PicoRem\",\"lan_rpc\":false}");return;
     }
     if(pr_web_eq(path,n,"/api/diagnostics")&&s->diagnostics){
         s->diagnostics(w->body,sizeof w->body,s->now);pr_web_response(w,200,"OK","application/json",w->body);return;

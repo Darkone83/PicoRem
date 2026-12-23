@@ -14,7 +14,7 @@ static pr_net_mailbox_t net_mailbox;
 static pr_web_status_t net_status;
 static volatile uint32_t net_epoch;
 static volatile bool net_ready;
-static bool net_started,net_wanted,net_fast,net_reset_web,net_measure,net_pause,net_dirty;
+static bool net_started,net_wanted,net_fast,net_reset_web,net_measure,net_pause,net_dirty,net_local_flash;
 static uint32_t net_gap_last,net_gap_max,net_gap_slow;
 static bool net_gap_seen;
 static uint32_t net_stack[2048] __attribute__((aligned(8)));
@@ -53,11 +53,13 @@ static void pr_net_worker(void){
         pr_net_http_step(now);
         if(net_link.enabled&&net_link.pending)prb_hw_tx_service(&net_link,now);
         bool active=net_link.enabled;
+        bool work=net_link.pending||net_link.queued_op||net_link.close_requested||
+            prb_baud_busy(&net_link)||net_web.id||net_link.modem_tcp_hint;
         uint32_t epoch=net_epoch;
         mutex_exit(&net_mutex);
-        /* No timer polling when radios are shut down. A publish event or
-         * the lockout FIFO interrupt wakes the parked core. */
-        if(active)busy_wait_us_32(200);
+        /* Sleep between bounded service deadlines, instead of burning
+         * Core 1 cycles. UART IRQ still drains the hardware FIFO. */
+        if(active)sleep_us(pr_net_wait_us(work));
         else while(net_epoch==epoch)__wfe();
     }
 }
@@ -109,11 +111,31 @@ static void pr_net_application(const pr_web_status_t *status){
     pr_mailbox_complete(&net_mailbox);pr_net_signal();
     mutex_exit(&net_mutex);
 }
+/* Local settings writes can wait. Reserve a quiet transport window under
+ * the same mutex that schedules traffic so a new request cannot race
+ * the autosave into the long emergency flash drain. */
+static bool pr_net_local_flash_begin(void){
+    if(!net_started)return true;
+    mutex_enter_blocking(&net_mutex);
+    if(!net_link.enabled&&!net_web.id&&net_mailbox.phase!=NET_RUNNING)net_mailbox.phase=NET_EMPTY;
+    bool ready=!net_pause&&!net_link.pending&&!net_link.queued_op&&
+        !prb_baud_busy(&net_link)&&!net_web.id&&!net_link.modem_tcp_hint&&
+        net_mailbox.phase==NET_EMPTY;
+    if(ready)net_pause=net_local_flash=true;
+    mutex_exit(&net_mutex);return ready;
+}
+static void pr_net_local_flash_end(void){
+    if(!net_started)return;
+    mutex_enter_blocking(&net_mutex);
+    net_local_flash=net_pause=false;pr_net_signal();
+    mutex_exit(&net_mutex);
+}
 /* Stop scheduling new UART work and drain any in-flight frame before XIP
  * is disabled. The mutex is acquired before lockout, so neither core can
  * be suspended while owning a resource needed by the flash writer.
  * A stuck bridge has a bounded drain; UART recovery handles any lost ACK. */
 uint32_t pr_flash_guard_begin(void){
+    display_flush(); /* Finish queued LCD work before XIP is disabled. */
     if(net_started){
         mutex_enter_blocking(&net_mutex);net_pause=true;mutex_exit(&net_mutex);
         uint32_t start=to_ms_since_boot(get_absolute_time());
@@ -130,22 +152,34 @@ uint32_t pr_flash_guard_begin(void){
 void pr_flash_guard_end(uint32_t irq){
     restore_interrupts(irq);
     if(net_started){
-        multicore_lockout_end_blocking();net_pause=false;
+        multicore_lockout_end_blocking();net_pause=net_local_flash;
         mutex_exit(&net_mutex);
     }
 }
-static void pr_net_dormant_begin(void){
-    if(net_started){mutex_enter_blocking(&net_mutex);multicore_lockout_start_blocking();}
+static bool pr_net_dormant_begin(void){
+    if(net_started){
+        mutex_enter_blocking(&net_mutex);
+        if(net_link.enabled||net_wanted||net_web.id||net_mailbox.phase==NET_RUNNING){
+            mutex_exit(&net_mutex);return false;
+        }
+        /* A disconnected generation may leave an undeliverable queued or
+         * completed reply. Never replay it and never let it veto sleep. */
+        net_mailbox.phase=NET_EMPTY;
+        multicore_lockout_start_blocking();
+    }
+    return true;
 }
 static void pr_net_dormant_end(void){
     if(net_started){multicore_lockout_end_blocking();mutex_exit(&net_mutex);}
 }
 #else
+static inline bool pr_net_local_flash_begin(void){return true;}
+static inline void pr_net_local_flash_end(void){}
 static inline void pr_net_begin(void){}
 static inline void pr_net_end(void){}
 static inline void pr_net_refresh(void){}
 static inline void pr_net_start(void){}
-static inline void pr_net_dormant_begin(void){}
+static inline bool pr_net_dormant_begin(void){return true;}
 static inline void pr_net_dormant_end(void){}
 #endif
 /* GCC scope cleanup guarantees early returns release the short policy lease. */

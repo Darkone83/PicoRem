@@ -1,4 +1,4 @@
-# PicoRem RP2040 firmware — r0.19.0
+# PicoRem RP2040 firmware — r0.20.2
 
 The primary controller owns the touchscreen UI, infrared transmission, physical keys, profile storage, power management, USB configuration and the local network application.
 
@@ -41,3 +41,48 @@ For subsequent updates, use the RP2040 UF2 installation path or [Studio's wirele
 - [Hardware requirements](../docs/hardware.md)
 - [Architecture and protocol references](../docs/architecture.md)
 - [Third-party notices](../third-party-licenses/README.md)
+
+## Runtime architecture
+
+- RP2040 hardware PIO generates ordinary IR carrier waveforms; DMA feeds
+  the state machine so the application can continue processing input.
+- Native LCD SPI uses paired DMA channels, bounded rectangle transfers and
+  two tile buffers rather than a full framebuffer. A compatibility SPI
+  path is retained.
+- Touch reports use the I2C hardware FIFOs and prioritized touch IRQs;
+  physical buttons, touch dispatch, LCD drawing and IR command scheduling
+  share the cooperative application loop on Core 0.
+- Core 1 handles network transport; UART receive uses interrupts.
+  Clock scaling and scheduling follow actual workload, with guards around
+  IR, I2C, USB, flash writes and wireless update operations.
+- Battery sampling runs cooperatively during normal operation. The
+  existing IR timing, repeat, activity, profile and USB/Wi-Fi protocol
+  formats remain compatible.
+
+## Power management
+
+The remote uses four local-input-based power states:
+
+| State | Factory timer | Behavior |
+| --- | --- | --- |
+| Active | On input | Normal display brightness and responsive controls |
+| Dim | 10 seconds | Reduced backlight brightness |
+| Light sleep | 30 seconds | Display/backlight off; wake by touch or physical key |
+| Deep sleep | 60 seconds | RP2040 enters dormant mode when safe; wake by physical key only |
+
+Timers are measured from the last local input. Existing saved values are
+preserved when updating. Change them in **Settings > Power & battery** on
+PicoRem or under **My PicoRem** in Studio. Zero disables an individual
+threshold.
+
+Deep sleep is available on battery power after pending operations have
+finished and the network has had time to become quiet. The RP2040 suspends
+its LCD, touch, ADC, SPI and UART activity, parks Core 1 and stops its main
+clock sources. The touch controller is held in reset. USB and firmware
+update activity prevent dormant entry. Press a physical button to wake
+before using USB or Wi-Fi configuration. The modem controls its own radio
+and power states using the existing UART protocol.
+
+The LCD, flash and modem supply rails and battery divider remain connected
+on the current PCB. Current consumption depends on the installed hardware,
+radio use, brightness, battery and activity; no fixed runtime is specified.

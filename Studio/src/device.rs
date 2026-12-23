@@ -72,6 +72,9 @@ pub struct PowerState {
     pub stage: u8,
 }
 impl PowerState {
+    pub fn stage_label(stage: u8) -> &'static str {
+        match stage { 0 => "Active", 1 => "Dimmed", 2 => "Light sleep", 3 => "Deep sleep / idle", _ => "Unknown" }
+    }
     pub fn decode(b: &[u8]) -> Result<Self> {
         let policy = Power::decode(b)?;
         Ok(Self {
@@ -127,7 +130,7 @@ impl Runtime {
             if self.bridge { "enabled" } else { "off" },
             self.wifi,
             self.ble,
-            self.stage
+            PowerState::stage_label(self.stage)
         )
     }
 }
@@ -367,9 +370,10 @@ pub struct Review {
     pub identity: [u8; 16],
     pub status: String,
     pub keys: Vec<KeyChange>,
+    pub details: crate::profile_review::Details,
 }
-type Signal = (String, u16, Vec<u8>);
-fn signal(base: &[u8], i: &layout::BaseInfo, n: u8) -> Option<Signal> {
+pub(crate) type Signal = (String, u16, Vec<u8>);
+pub(crate) fn signal(base: &[u8], i: &layout::BaseInfo, n: u8) -> Option<Signal> {
     if n == 255 {
         return None;
     }
@@ -441,6 +445,7 @@ pub fn compare(proposed: &[u8], installed: Option<&[u8]>) -> Result<Review> {
         }
         .into(),
         keys,
+        details: crate::profile_review::compare(proposed, installed)?,
     })
 }
 pub fn review(c: &mut Client, profiles: &[Vec<u8>]) -> Result<(Directory, Vec<Review>)> {

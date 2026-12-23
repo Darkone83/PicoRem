@@ -47,6 +47,97 @@ pub fn snapshot(src: &Path, dest: &Path) -> Result<usize> {
     }
     Ok(n)
 }
+/// Verified full SQLite snapshot. Unlike a JSON export, this preserves
+/// every indexed row, source revision, validation result and deferred
+/// Harmony reference. External archive contents remain separate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexBackup {
+    pub models: usize,
+    pub bytes: u64,
+    pub deferred: usize,
+    pub previous: Option<PathBuf>,
+}
+fn index_counts(db: &Connection) -> Result<(usize, usize)> {
+    if !has_table(db, "models") {
+        return Err("Not a PicoRem catalog: models table missing".into());
+    }
+    // Check the shared native/Python schema without rewriting it.
+    db.prepare("SELECT id,source,revision,path,category,brand,model,commands,command_names,license FROM models LIMIT 0")
+        .map_err(|e| format!("Incompatible PicoRem catalog schema: {e}"))?;
+    let health: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if health != "ok" {
+        return Err(format!("Catalog integrity check failed: {health}"));
+    }
+    let models = db.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let deferred = if has_table(db, "harmony_refs") {
+        db.prepare("SELECT id,codeset FROM harmony_refs LIMIT 0").map_err(|e| e.to_string())?;
+        if !has_table(db, "harmony_mounts") {
+            return Err("Deferred Harmony archive metadata is missing".into());
+        }
+        db.prepare("SELECT source,root FROM harmony_mounts LIMIT 0").map_err(|e| e.to_string())?;
+        db.query_row("SELECT count(*) FROM harmony_refs", [], |r| r.get(0)).map_err(|e| e.to_string())?
+    } else { 0 };
+    Ok((models, deferred))
+}
+pub fn model_count(path: &Path) -> Result<usize> {
+    open(path)?.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).map_err(|e| e.to_string())
+}
+fn destination_idle(destination: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = destination.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        if Path::new(&sidecar).exists() {
+            return Err("Destination has active SQLite journal files. Close other Studio instances before retrying.".into());
+        }
+    }
+    Ok(())
+}
+pub fn backup_index(source: &Path, destination: &Path) -> Result<IndexBackup> {
+    if !source.is_file() {
+        return Err("No indexed catalog file was found".into());
+    }
+    if std::fs::canonicalize(source).ok() == std::fs::canonicalize(destination).ok() {
+        return Err("Choose a different file from the active catalog".into());
+    }
+    if destination.exists() && !destination.is_file() {
+        return Err("The backup destination is not a regular file".into());
+    }
+    // Never replace a live database with sidecars (another process may
+    // own them). Existing Studio workers are also gated by the caller.
+    destination_idle(destination)?;
+    let db = open(source)?;
+    let counts = index_counts(&db)?;
+    let dir = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = tempfile::Builder::new().prefix("picorem-index-").tempdir_in(dir).map_err(|e| e.to_string())?;
+    let image = tmp.path().join("catalog.sqlite3");
+    db.execute("VACUUM INTO ?1", [image.to_str().ok_or("Invalid catalog path")?])
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    let check = open(&image)?;
+    let verified = index_counts(&check)?;
+    drop(check);
+    if counts != verified {
+        return Err("Catalog changed during snapshot; retry when indexing is idle".into());
+    }
+    let bytes = std::fs::metadata(&image).map_err(|e| e.to_string())?.len();
+    destination_idle(destination)?;
+    let previous = if destination.exists() {
+        let file = dir.join(format!("catalog-previous-{}.sqlite3", uuid::Uuid::new_v4()));
+        std::fs::rename(destination, &file).map_err(|e| e.to_string())?;
+        Some(file)
+    } else { None };
+    if let Err(e) = std::fs::rename(&image, destination) {
+        if let Some(old) = &previous {
+            if let Err(rollback) = std::fs::rename(old, destination) {
+                return Err(format!("Snapshot install failed: {e}; previous database retained at {} (restore failed: {rollback})", old.display()));
+            }
+        }
+        return Err(format!("Snapshot install failed; original retained: {e}"));
+    }
+    Ok(IndexBackup { models: verified.0, deferred: verified.1, bytes, previous })
+}
 fn has_table(db: &Connection, name: &str) -> bool {
     db.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -1043,4 +1134,42 @@ pub fn coverage(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<V
     report["record_kinds"] = json!(kinds);
     report["note"]=json!("Deferred Harmony code sets are not expanded. Exact executable signals or stored reference records only.");
     Ok(report)
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    fn fixture(path: &Path, model: &str) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE models(id TEXT PRIMARY KEY,source TEXT,revision TEXT,path TEXT,category TEXT,brand TEXT,model TEXT,commands TEXT,command_names TEXT,license TEXT); CREATE TABLE extra (note TEXT); INSERT INTO extra VALUES ('source metadata');").unwrap();
+        db.execute("INSERT INTO models VALUES ('id','fixture','rev','path','TV','Test',?1,'[]','','terms')", [model]).unwrap();
+    }
+    #[test]
+    fn snapshot_retains_all_tables_and_previous_database() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("source.db");
+        let dst = d.path().join("destination.db");
+        fixture(&src,"Source");
+        fixture(&dst,"Original");
+        let report = backup_index(&src,&dst).unwrap();
+        assert_eq!(report.models,1);
+        let before: String = open(&report.previous.unwrap()).unwrap().query_row("SELECT model FROM models",[],|r|r.get(0)).unwrap();
+        assert_eq!(before,"Original");
+        let db = open(&dst).unwrap();
+        let note: String = db.query_row("SELECT note FROM extra",[],|r|r.get(0)).unwrap();
+        assert_eq!(note,"source metadata");
+        assert_eq!(db.query_row("SELECT model FROM models",[],|r|r.get::<_,String>(0)).unwrap(),"Source");
+        assert!(backup_index(&src,&src).is_err());
+    }
+    #[test]
+    fn invalid_source_leaves_destination_intact() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("bad.db");
+        let dst = d.path().join("destination.db");
+        Connection::open(&src).unwrap().execute_batch("CREATE TABLE models(id TEXT);").unwrap();
+        fixture(&dst,"Keep");
+        let before = std::fs::read(&dst).unwrap();
+        assert!(backup_index(&src,&dst).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(),before);
+    }
 }

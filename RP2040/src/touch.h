@@ -8,7 +8,14 @@ void touch_hw_prepare(void);
 bool touch_probe(void);
 void touch_scan(void);
 void touch_bus_report(void);
-touch_result_t touch_read(touch_sample_t *sample);
+/* Core 0 owns I2C0. Start and service never wait for bus bytes. */
+bool touch_poll_start(void);
+bool touch_poll_service(touch_sample_t *sample,touch_result_t *result);
+bool touch_poll_busy(void);
+void touch_poll_cancel(void);
+/* Reset-held deep sleep; resume preserves the last validated bus speed. */
+void touch_suspend(void);
+void touch_resume(void);
 uint32_t touch_irq_count(void);
 void touch_clock_changed(void);
 unsigned touch_bus_hz(void);

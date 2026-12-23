@@ -5,14 +5,15 @@
 
 /* GP8..11 matrix rows have low output latches. They are inputs during
  * normal scanning and are all driven LOW only for dormant wake detection.
- * GP12..15 columns and GP20/22/25 power sense are active low.
+ * GP12..15 columns are active low. Power sense is checked only on entry.
  * Touch is deliberately not a wake source in screen-off mode.
  * No polling timer runs in dormant; wake is by external GPIO alone. */
 enum { PR_WAKE_KEY=1u, PR_WAKE_TOUCH=2u, PR_WAKE_USB=4u };
 
 typedef enum {
     PR_DORMANT_READY, PR_DORMANT_UNSUPPORTED, PR_DORMANT_USB,
-    PR_DORMANT_TOUCH_OFFLINE, PR_DORMANT_BUSY, PR_DORMANT_INPUT
+    PR_DORMANT_TOUCH_OFFLINE, PR_DORMANT_BUSY, PR_DORMANT_INPUT,
+    PR_DORMANT_MODEM, PR_DORMANT_STORAGE
 } pr_dormant_status_t;
 
 typedef struct {
@@ -30,6 +31,19 @@ static inline pr_dormant_status_t pr_dormant_eligible(bool clock_ok,
     return PR_DORMANT_READY;
 }
 
+static inline const char *pr_dormant_status_text(pr_dormant_status_t status){
+    switch(status){
+        case PR_DORMANT_READY:return "ready";
+        case PR_DORMANT_UNSUPPORTED:return "clock unavailable";
+        case PR_DORMANT_USB:return "USB/power not battery-only";
+        case PR_DORMANT_TOUCH_OFFLINE:return "touch offline (legacy)";
+        case PR_DORMANT_BUSY:return "service busy";
+        case PR_DORMANT_INPUT:return "key held / wake column low";
+        case PR_DORMANT_MODEM:return "modem draining";
+        case PR_DORMANT_STORAGE:return "settings pending";
+        default:return "unknown";
+    }
+}
 static inline const char *pr_dormant_wake_text(uint8_t wake){
     if(wake==PR_WAKE_KEY)return "Key";
     if(wake==PR_WAKE_TOUCH)return "Touch";
@@ -41,7 +55,7 @@ static inline const char *pr_dormant_wake_text(uint8_t wake){
 #if defined(PICO_RP2040) && PICO_RP2040
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
-#include "hardware/rtc.h" /* RTC_CLOCK_FREQ_HZ (SDK 2.3.0 RP2040) */
+#include "hardware/rtc.h" /* RTC_CLOCK_FREQ_HZ (SDK 2.3.1 RP2040) */
 #include "hardware/pll.h"
 #include "hardware/xosc.h"
 #include "hardware/sync.h"
@@ -51,7 +65,7 @@ static inline const char *pr_dormant_wake_text(uint8_t wake){
 #include "hardware/regs/clocks.h"
 #include "hardware/regs/rosc.h"
 
-/* Use the SDK 2.3.0 clock APIs already provided transitively by
+/* Use the SDK 2.3.1 clock APIs already provided transitively by
  * hardware_clocks. No pico-extras, new CMake target or board definition. */
 static inline bool pr_dormant_hw_supported(const pr_cpu_state_t *cpu){
     return cpu->available && cpu->boot_hz==SYS_CLK_HZ &&
@@ -66,7 +80,7 @@ static inline bool pr_dormant_hw_supported(const pr_cpu_state_t *cpu){
 }
 
 #define PR_DORMANT_EVENTS (GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_EDGE_FALL)
-static const uint8_t pr_wake_pins[]={12,13,14,15,20,22,25};
+static const uint8_t pr_wake_pins[]={12,13,14,15};
 static inline uint8_t pr_dormant_pin_kind(unsigned pin){
     return pin<=15u?PR_WAKE_KEY:PR_WAKE_USB;
 }
@@ -86,6 +100,11 @@ static inline void pr_dormant_rows(bool driven){
         gpio_set_dir(pin,driven?GPIO_OUT:GPIO_IN);
     }
 }
+static inline bool pr_dormant_columns_clear(void){
+    pr_dormant_rows(true);busy_wait_us_32(50);
+    bool clear=gpio_get(12)&&gpio_get(13)&&gpio_get(14)&&gpio_get(15);
+    pr_dormant_rows(false);return clear;
+}
 /* Returns true only if the XOSC dormant instruction was executed. On a
  * pre-existing or racing input, restore the normal matrix and abort.
  * IRQs are masked across clock switching; GPIO dormant wake is independent
@@ -94,12 +113,17 @@ static inline bool pr_dormant_hw_wait(pr_cpu_state_t *cpu,uint8_t *wake){
     *wake=0;
     if(!pr_dormant_hw_supported(cpu)||cpu->reduced)return false;
     uint32_t irq=save_and_disable_interrupts();
-    for(unsigned i=0;i<sizeof pr_wake_pins;++i)
-        gpio_set_dormant_irq_enabled(pr_wake_pins[i],PR_DORMANT_EVENTS,true);
     pr_dormant_rows(true);
     busy_wait_us_32(50);
+    for(unsigned i=0;i<sizeof pr_wake_pins;++i){
+        /* Normal scanning leaves falling-edge latches on columns. Clear
+         * those only after the rows settle; LOW remains armed as well. */
+        gpio_acknowledge_irq(pr_wake_pins[i],GPIO_IRQ_EDGE_FALL);
+        gpio_set_dormant_irq_enabled(pr_wake_pins[i],PR_DORMANT_EVENTS,true);
+    }
     *wake=pr_dormant_pending();
     bool entered=false;
+    if(!gpio_get(25)||!gpio_get(20)||!gpio_get(22))*wake|=PR_WAKE_USB;
     if(!*wake){
         /* clk_ref already uses XOSC. Move every PLL consumer before
          * stopping the PLLs. Leave ref/tick settings unchanged. */
@@ -114,11 +138,15 @@ static inline bool pr_dormant_hw_wait(pr_cpu_state_t *cpu,uint8_t *wake){
         const uint32_t rosc_ctrl=rosc_hw->ctrl;
         rosc_hw->ctrl=(rosc_ctrl&~ROSC_CTRL_ENABLE_BITS)|
             (ROSC_CTRL_ENABLE_VALUE_DISABLE<<ROSC_CTRL_ENABLE_LSB);
-        while(rosc_hw->status&ROSC_STATUS_STABLE_BITS)tight_loop_contents();
+        uint32_t rosc_at=time_us_32();
+        while((rosc_hw->status&(ROSC_STATUS_STABLE_BITS|ROSC_STATUS_ENABLED_BITS))&&
+              (uint32_t)(time_us_32()-rosc_at)<1000u)tight_loop_contents();
+        bool rosc_stopped=!(rosc_hw->status&(ROSC_STATUS_STABLE_BITS|ROSC_STATUS_ENABLED_BITS));
         /* Last check rejects an input that arrived during clock changes.
          * Falling-edge latches remain armed across the subsequent stop. */
         *wake=pr_dormant_pending();
-        if(!*wake){
+        if(!gpio_get(25)||!gpio_get(20)||!gpio_get(22))*wake|=PR_WAKE_USB;
+        if(!*wake&&rosc_stopped){
             entered=true;
             xosc_dormant(); /* CPU, system timer, XOSC and peripherals stop. */
             *wake=pr_dormant_pending();
@@ -148,6 +176,7 @@ static inline bool pr_dormant_hw_wait(pr_cpu_state_t *cpu,uint8_t *wake){
     return entered;
 }
 #else
+static inline bool pr_dormant_columns_clear(void){return false;}
 static inline bool pr_dormant_hw_supported(const pr_cpu_state_t *cpu){(void)cpu;return false;}
 static inline bool pr_dormant_hw_wait(pr_cpu_state_t *cpu,uint8_t *wake){(void)cpu;*wake=0;return false;}
 #endif

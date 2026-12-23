@@ -30,10 +30,11 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
 /* Prefer full RX availability during association, DHCP and a short stable
  * interval. Restore the previous low-power policy once an IP is established.
  * Coexistence may reject a PS setting; it must not abort a valid Wi-Fi join. */
-static void wifi_awake_set(bool awake){
+static bool wifi_awake_set(bool awake){
     esp_err_t e=esp_wifi_set_ps(awake?WIFI_PS_NONE:WIFI_PS_MIN_MODEM);
     if(e!=ESP_OK)ESP_LOGW(TAG,"Wi-Fi power save %s: %s",awake?"off":"restore",esp_err_to_name(e));
     else wifi_awake=awake;
+    return e==ESP_OK;
 }
 static esp_err_t wifi_start(void){
     esp_err_t e;
@@ -52,7 +53,7 @@ static esp_err_t wifi_start(void){
 }
 static esp_err_t wifi_off(void){
     modem_port=0;modem_listen_attempts=0;modem_listen_at=0;
-    wifi_events_reset(false);wifi_ip_seen=false;wifi_awake=false;wifi_live_ip=0;wifi_ps_restore_attempts=0;
+    wifi_events_reset(false);wifi_ip_seen=false;wifi_awake=false;wifi_live_ip=0;wifi_transfer_seen=false;wifi_stabilizing=false;wifi_ps_attempt_at=0;wifi_ps_retry_ms=1000u;
     prb_tcp_stop(&tcp);prx_net_reset();
     if(wifi_started){
         if(st.wifi==PRB_SCANNING)(void)esp_wifi_scan_stop();
@@ -151,7 +152,8 @@ static bool wifi_current_link(wifi_ap_record_t *ap,uint32_t *ip){
 }
 static void wifi_ready(uint32_t now,uint32_t ip,const wifi_ap_record_t *ap){
     st.wifi=PRB_CONNECTED;st.error=0;wifi_used=now;wifi_live_ip=ip;
-    wifi_stable_at=now+PR_WIFI_STABLE_MS;wifi_ps_restore_attempts=0;
+    wifi_stable_at=now+PR_WIFI_STABLE_MS;
+    wifi_ps_attempt_at=wifi_stable_at;wifi_transfer_seen=false;wifi_stabilizing=true;wifi_ps_retry_ms=1000u;
     modem_listen_attempts=0;modem_listen_at=now;
     radio_led_event(&led,0,PRB_LED_GREEN,2);
     ESP_LOGI(TAG,"Wi-Fi address ready: attempt=%u channel=%u RSSI=%d dBm",(unsigned)wifi_join.attempts,(unsigned)ap->primary,(int)ap->rssi);
@@ -211,9 +213,18 @@ static void wifi_update(void){
                 }
             }
             if(st.wifi==PRB_CONNECTED){
-                if(wifi_awake&&wifi_ps_restore_attempts<3u&&pr_wifi_due(now,wifi_stable_at)){
-                    ++wifi_ps_restore_attempts;wifi_awake_set(false);
-                    wifi_stable_at=now+1000u;
+                /* Leave the proven association/DHCP policy untouched.
+                 * Once stable, use full RX only for a real data burst and
+                 * only while BLE is off. Rate-limit PS changes (driver or
+                 * coexistence may refuse); never fail a valid connection. */
+                if(modem_socket_work(now)){wifi_last_transfer=now;wifi_transfer_seen=true;}
+                if(wifi_stabilizing&&pr_wifi_due(now,wifi_stable_at))wifi_stabilizing=false;
+                if(!wifi_stabilizing&&pr_wifi_due(now,wifi_ps_attempt_at)){
+                    bool awake=!ble_initialized&&wifi_transfer_seen&&
+                        (uint32_t)(now-wifi_last_transfer)<1000u;
+                    if(awake==wifi_awake||wifi_awake_set(awake))wifi_ps_retry_ms=1000u;
+                    else if(wifi_ps_retry_ms<8000u)wifi_ps_retry_ms*=2u;
+                    wifi_ps_attempt_at=now+wifi_ps_retry_ms;
                 }
                 if(tcp.listener>=0&&!tcp.persistent&&radio_due(now,tcp.deadline)){prb_tcp_stop(&tcp);wifi_used=now-PRB_RADIO_IDLE_MS;}
                 if(tcp.listener<0&&!modem_port&&!net_v1.count&&atomic_load(&dns_state)!=1u&&radio_idle(now,wifi_used)){

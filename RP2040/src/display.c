@@ -3,6 +3,8 @@
 #include "hardware/spi.h"
 #include "hardware/pwm.h"
 #include "hardware/clocks.h"
+#include "hardware/dma.h"
+#include <string.h>
 
 /* Conservative 16 MHz request (15.625 MHz on the standard 125 MHz clock).
  * The ST7789T3 is rated for faster writes, but cable/PCB signal quality
@@ -16,11 +18,20 @@
 
 // PicoRem schematic GPIOs, not the stock Pico default SPI pins.
 enum { LCD_SCK=2, LCD_MOSI=3, LCD_DC=4, LCD_CS=5, LCD_RST=6, LCD_BL=7 };
-static bool initialized, sleeping, pwm_active;
+static bool initialized, sleeping, pwm_active, touch_reset;
 static unsigned wanted=100, lcd_hz;
 static bool lcd_safe=PR_LCD_SAFE_DEFAULT;
+static void (*lcd_wait_hook)(void);
+void display_set_wait_hook(void (*hook)(void)){lcd_wait_hook=hook;}
+static void lcd_wait_pump(void){if(lcd_wait_hook)lcd_wait_hook();}
+static void lcd_wait_delay(unsigned ms){
+    uint32_t until=time_us_32()+ms*1000u;
+    while((int32_t)(time_us_32()-until)<0){
+        lcd_wait_pump();sleep_us(100);
+    }
+}
 unsigned display_bus_hz(void){return lcd_hz;}
-void display_use_safe_bus(bool safe){lcd_safe=safe;if(initialized&&!sleeping)lcd_hz=spi_set_baudrate(spi0,safe?8000000u:PR_LCD_SPI_HZ);}
+void display_use_safe_bus(bool safe){display_flush();lcd_safe=safe;if(initialized&&!sleeping)lcd_hz=spi_set_baudrate(spi0,safe?8000000u:PR_LCD_SPI_HZ);}
 bool display_safe_bus(void){return lcd_safe;}
 static void output(unsigned pin, bool value) {
     gpio_init(pin); gpio_put(pin, value); gpio_set_dir(pin, GPIO_OUT);
@@ -36,20 +47,22 @@ static void command(uint8_t cmd, const uint8_t *data, size_t len) {
     gpio_put(LCD_CS, 1);
 }
 /* Use native 16-bit SPI frames for RGB565, preserving the original wire
- * byte order. Keep the original 8-bit path in compatibility mode. No DMA
- * channels are claimed, so IR capture resource ownership is unchanged. */
+ * byte order. Keep the original 8-bit path in compatibility mode. The
+ * synchronous fallback does not claim additional DMA channels. */
 static void pixel_stream(const uint16_t *src,size_t count,bool increment){
     if(lcd_safe){
         uint8_t block[256];
         while(count){
             size_t n=count>128u?128u:count;
             for(size_t i=0;i<n;++i){uint16_t c=increment?*src++:*src;block[2*i]=(uint8_t)(c>>8);block[2*i+1]=(uint8_t)c;}
-            spi_write_blocking(spi0,block,n*2u);count-=n;
+            spi_write_blocking(spi0,block,n*2u);count-=n;lcd_wait_pump();
         }
-    }else if(increment)spi_write16_blocking(spi0,src,count);
+    }else if(increment){
+        while(count){size_t n=count>128u?128u:count;spi_write16_blocking(spi0,src,n);src+=n;count-=n;lcd_wait_pump();}
+    }
     else{
         uint16_t block[128];for(unsigned i=0;i<128;++i)block[i]=*src;
-        while(count){size_t n=count>128u?128u:count;spi_write16_blocking(spi0,block,n);count-=n;}
+        while(count){size_t n=count>128u?128u:count;spi_write16_blocking(spi0,block,n);count-=n;lcd_wait_pump();}
     }
     while(spi_is_busy(spi0))tight_loop_contents();
 }
@@ -69,15 +82,132 @@ static void pixel_end(void){
     gpio_put(LCD_CS,1);
     if(!lcd_safe)spi_set_format(spi0,8,SPI_CPOL_0,SPI_CPHA_0,SPI_MSB_FIRST);
 }
+/* Core 0 owns the draw queue. The LCD is a framebuffer; only two small
+ * SRAM tiles are required. Never DMA from a caller's stack, mutable
+ * renderer scratch, or XIP flash. Solid fills use a stable single pixel.
+ * Paired RX DMA drains SPI's receive FIFO while TX is active. */
+#define LCD_DMA_QUEUE 16u
+#define LCD_DMA_TILE_PIXELS 960u
+#define LCD_DMA_TILES 2u
+typedef struct {
+    uint16_t x,y,w,h,color;
+    int8_t tile; /* -1 = nonincrementing fill */
+} lcd_job_t;
+static lcd_job_t lcd_jobs[LCD_DMA_QUEUE];
+static uint16_t lcd_tiles[LCD_DMA_TILES][LCD_DMA_TILE_PIXELS];
+static bool lcd_tile_used[LCD_DMA_TILES],lcd_dma_claimed,lcd_dma_running;
+static unsigned lcd_head,lcd_count;
+static int lcd_dma_tx=-1,lcd_dma_rx=-1;
+static uint16_t lcd_rx_sink;
+static uint32_t lcd_dma_count,lcd_dma_deadline,lcd_dma_errors;
+static bool lcd_fault;
+static void display_spi_enable(void);
+static bool display_dma_init(void){
+    if(lcd_dma_claimed)return lcd_dma_tx>=0&&lcd_dma_rx>=0;
+    lcd_dma_claimed=true;
+    lcd_dma_tx=dma_claim_unused_channel(false);
+    if(lcd_dma_tx<0)return false;
+    lcd_dma_rx=dma_claim_unused_channel(false);
+    if(lcd_dma_rx<0){dma_channel_unclaim((unsigned)lcd_dma_tx);lcd_dma_tx=-1;return false;}
+    return true;
+}
+bool display_busy(void){return lcd_count!=0||lcd_dma_running;}
+uint32_t display_dma_transfers(void){return lcd_dma_count;}
+uint32_t display_dma_errors(void){return lcd_dma_errors;}
+bool display_take_fault(void){bool v=lcd_fault;lcd_fault=false;return v;}
+void display_service(void){
+    if(lcd_dma_running){
+        if(dma_channel_is_busy((unsigned)lcd_dma_tx)||dma_channel_is_busy((unsigned)lcd_dma_rx)||spi_is_busy(spi0)){
+            if((int32_t)(time_us_32()-lcd_dma_deadline)<0)return;
+            /* Abort before touching the SPI registers; terminate the
+             * partial rectangle and retry future drawing via proven safe SPI. */
+            dma_channel_abort((unsigned)lcd_dma_tx);dma_channel_abort((unsigned)lcd_dma_rx);
+            gpio_put(LCD_CS,1);spi_deinit(spi0);
+            lcd_dma_running=false;lcd_head=lcd_count=0;
+            memset(lcd_tile_used,0,sizeof lcd_tile_used);
+            ++lcd_dma_errors;lcd_fault=true;lcd_safe=true;
+            display_spi_enable();return;
+        }
+        pixel_end();
+        lcd_job_t *j=&lcd_jobs[lcd_head];
+        if(j->tile>=0)lcd_tile_used[(unsigned)j->tile]=false;
+        lcd_head=(lcd_head+1u)%LCD_DMA_QUEUE;--lcd_count;
+        lcd_dma_running=false;++lcd_dma_count;
+    }
+    while(lcd_count&&!lcd_dma_running){
+        lcd_job_t *j=&lcd_jobs[lcd_head];
+        if(!pixel_begin(j->x,j->y,j->w,j->h)){
+            if(j->tile>=0)lcd_tile_used[(unsigned)j->tile]=false;
+            lcd_head=(lcd_head+1u)%LCD_DMA_QUEUE;--lcd_count;continue;
+        }
+        unsigned tx=(unsigned)lcd_dma_tx,rx=(unsigned)lcd_dma_rx;
+        const uint16_t *src=j->tile>=0?lcd_tiles[(unsigned)j->tile]:&j->color;
+        uint32_t n=(uint32_t)j->w*j->h;
+        /* Commands use blocking SPI which drains RX. Clear stale data
+         * before enabling paired channels and preserve transfer order. */
+        while(spi_is_readable(spi0))(void)spi_get_hw(spi0)->dr;
+        dma_channel_config tc=dma_channel_get_default_config(tx);
+        channel_config_set_transfer_data_size(&tc,DMA_SIZE_16);
+        channel_config_set_read_increment(&tc,j->tile>=0);
+        channel_config_set_write_increment(&tc,false);
+        channel_config_set_dreq(&tc,spi_get_dreq(spi0,true));
+        dma_channel_config rc=dma_channel_get_default_config(rx);
+        channel_config_set_transfer_data_size(&rc,DMA_SIZE_16);
+        channel_config_set_read_increment(&rc,false);
+        channel_config_set_write_increment(&rc,false);
+        channel_config_set_dreq(&rc,spi_get_dreq(spi0,false));
+        dma_channel_configure(rx,&rc,&lcd_rx_sink,&spi_get_hw(spi0)->dr,n,false);
+        dma_channel_configure(tx,&tc,&spi_get_hw(spi0)->dr,src,n,false);
+        lcd_dma_running=true;
+        lcd_dma_deadline=time_us_32()+250000u;
+        dma_start_channel_mask((1u<<tx)|(1u<<rx));
+    }
+}
+void display_flush(void){
+    while(display_busy()){display_service();if(display_busy()){lcd_wait_pump();sleep_us(25);}}
+}
+static void lcd_enqueue(lcd_job_t j){
+    while(lcd_count==LCD_DMA_QUEUE){display_service();if(lcd_count==LCD_DMA_QUEUE){lcd_wait_pump();sleep_us(25);}}
+    if(lcd_safe){
+        const uint16_t *src=j.tile<0?&j.color:lcd_tiles[(unsigned)j.tile];
+        if(pixel_begin(j.x,j.y,j.w,j.h)){pixel_stream(src,(size_t)j.w*j.h,j.tile>=0);pixel_end();}
+        if(j.tile>=0)lcd_tile_used[(unsigned)j.tile]=false;
+        return;
+    }
+    lcd_jobs[(lcd_head+lcd_count)%LCD_DMA_QUEUE]=j;++lcd_count;display_service();
+}
+static int lcd_tile(void){
+    for(;;){
+        for(unsigned i=0;i<LCD_DMA_TILES;++i)if(!lcd_tile_used[i]){lcd_tile_used[i]=true;return (int)i;}
+        display_service();lcd_wait_pump();sleep_us(25);
+    }
+}
+static bool lcd_valid(unsigned x,unsigned y,unsigned w,unsigned h){
+    return !sleeping&&w&&h&&x<LCD_WIDTH&&y<LCD_HEIGHT&&w<=LCD_WIDTH-x&&h<=LCD_HEIGHT-y;
+}
 void display_fill(unsigned x,unsigned y,unsigned w,unsigned h,uint16_t rgb){
-    if(!pixel_begin(x,y,w,h))return;
-    pixel_stream(&rgb,(size_t)w*h,false);
-    pixel_end();
+    if(!lcd_valid(x,y,w,h))return;
+    /* Tiny primitives are faster synchronously when no DMA work is
+     * pending. Keep the original safe 8-bit path available. */
+    if(lcd_safe||!display_dma_init()||(!display_busy()&&w*h<=16u)){
+        display_flush();if(!pixel_begin(x,y,w,h))return;
+        pixel_stream(&rgb,(size_t)w*h,false);pixel_end();return;
+    }
+    lcd_enqueue((lcd_job_t){x,y,w,h,rgb,-1});
 }
 void display_pixels(unsigned x,unsigned y,unsigned w,unsigned h,const uint16_t *pixels){
-    if(!pixels||!pixel_begin(x,y,w,h))return;
-    pixel_stream(pixels,(size_t)w*h,true);
-    pixel_end();
+    if(!pixels||!lcd_valid(x,y,w,h))return;
+    if(lcd_safe||!display_dma_init()||(!display_busy()&&w*h<=16u)){
+        display_flush();if(!pixel_begin(x,y,w,h))return;
+        pixel_stream(pixels,(size_t)w*h,true);pixel_end();return;
+    }
+    unsigned rows=LCD_DMA_TILE_PIXELS/w;
+    for(unsigned at=0;at<h;at+=rows){
+        unsigned count=h-at<rows?h-at:rows;
+        int tile=lcd_tile();
+        memcpy(lcd_tiles[tile],pixels+(size_t)at*w,(size_t)w*count*sizeof(uint16_t));
+        lcd_enqueue((lcd_job_t){x,y+at,w,count,0,(int8_t)tile});
+    }
 }
 /* GP7 controls backlight; GP23 uses GPIO input IRQs, never PWM. */
 static void display_apply_bl(unsigned percent){
@@ -114,11 +244,17 @@ static void display_spi_enable(void){
     spi_set_format(spi0,8,SPI_CPOL_0,SPI_CPHA_0,SPI_MSB_FIRST);
     gpio_set_function(LCD_SCK,GPIO_FUNC_SPI);gpio_set_function(LCD_MOSI,GPIO_FUNC_SPI);
 }
+void display_touch_reset(void){
+    touch_reset=true;
+    /* If the LCD and TP reset nets are tied on a module variant, never
+     * drive this pin high against the touch controller's asserted reset. */
+    gpio_set_dir(LCD_RST,GPIO_IN);gpio_pull_up(LCD_RST);
+}
 void display_sleep(bool asleep){
     if(!initialized||asleep==sleeping)return;
     if(asleep){
-        display_apply_bl(0u);
-        command(0x28,0,0);command(0x10,0,0);sleep_ms(120);
+        display_apply_bl(0u);display_flush();
+        command(0x28,0,0);command(0x10,0,0);lcd_wait_delay(120);
         /* Panel supply is unswitched. Enter its internal low-power state,
            then stop SPI and leave all bus pins at defined idle levels. */
         spi_deinit(spi0);lcd_hz=0;
@@ -126,9 +262,17 @@ void display_sleep(bool asleep){
         sleeping=true;
     }else{
         /* Keep backlight dark until panel exits sleep; main redraws first. */
+        if(touch_reset)output(LCD_RST,1);
         display_spi_enable();
-        command(0x11,0,0);sleep_ms(120);
-        command(0x29,0,0);sleep_ms(20);sleeping=false;
+        command(0x11,0,0);lcd_wait_delay(120);
+        if(touch_reset){
+            /* The module may share reset circuitry. Restore panel format
+             * and orientation before any pixels, without lighting it. */
+            const uint8_t rgb565=0x55,portrait=0xC0;
+            command(0x3A,&rgb565,1);command(0x36,&portrait,1);
+            command(0x21,0,0);command(0x13,0,0);touch_reset=false;
+        }
+        command(0x29,0,0);lcd_wait_delay(20);sleeping=false;
     }
 }
 void display_init(void) {
@@ -142,7 +286,7 @@ void display_init(void) {
     const uint8_t rgb565=0x55, portrait=0xC0;
     command(0x3A,&rgb565,1); command(0x36,&portrait,1);
     command(0x21,0,0); command(0x13,0,0);
-    display_fill(0,0,LCD_WIDTH,LCD_HEIGHT,0);
+    display_fill(0,0,LCD_WIDTH,LCD_HEIGHT,0);display_flush();
     command(0x29,0,0); sleep_ms(20);
     initialized=true;
 }

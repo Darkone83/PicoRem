@@ -8,6 +8,9 @@
 #include "driver/rmt_encoder.h"
 #include "esp_sleep.h"
 #include "sdkconfig.h"
+#if defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -28,6 +31,7 @@ void ble_store_config_init(void);
 #include "radio_policy.h"
 #include "wifi_join_policy.h"
 #include "sleep_policy.h"
+#include "modem_power_policy.h"
 #include "host/ble_gatt.h"
 #include "lwip/sockets.h"
 #include <errno.h>
@@ -71,6 +75,8 @@ static bool rgb_ready,sleep_armed,rgb_test_active;
 static uint32_t rgb_test_until;
 static uint32_t sleep_due;
 static prb_sleep_policy_t sleep_policy;
+static prb_suspend_retry_t suspend_retry;
+static prb_cpu_tail_t cpu_tail;
 /* Retained storage stays valid even if a driver timeout occurs. */
 static rmt_symbol_word_t rgb_words[25];
 static bool wifi_initialized,wifi_started,ble_initialized,ble_host_stopped;
@@ -79,8 +85,10 @@ static pr_wifi_join_t wifi_join;
 static pr_wifi_events_t wifi_events;
 static portMUX_TYPE wifi_mux=portMUX_INITIALIZER_UNLOCKED;
 static bool wifi_ip_seen,wifi_awake;
-static uint8_t wifi_ps_restore_attempts;
 static uint32_t wifi_sample_at,wifi_stable_at,wifi_live_ip;
+static uint32_t wifi_ps_attempt_at,wifi_last_transfer;
+static bool wifi_transfer_seen,wifi_stabilizing;
+static uint32_t wifi_ps_retry_ms;
 static atomic_uint ble_handle;
 static radio_led_t led;
 static uint32_t wifi_deadline,ble_deadline,wifi_used,ble_used;
@@ -109,6 +117,49 @@ static atomic_uint auth_action,auth_code,security_flags;
 
 static uint32_t now_ms(void){return (uint32_t)(esp_timer_get_time()/1000);}
 static uint8_t fail(int err){st.error=(uint32_t)err;return PRB_HW_ERROR;}
+
+/* The UART is XTAL-clocked; allow DFS but never automatic light sleep,
+ * which could consume a valid frame outside the agreed wake handshake. */
+#if defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t cpu_lock;
+static bool cpu_lock_held;
+static void modem_pm_init(void){
+    const esp_pm_config_t cfg={.max_freq_mhz=CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz=80,.light_sleep_enable=false};
+    esp_err_t e=esp_pm_configure(&cfg);
+    if(e==ESP_OK)e=esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX,0,"pr_transport",&cpu_lock);
+    if(e!=ESP_OK){cpu_lock=NULL;ESP_LOGW(TAG,"DFS setup: %s",esp_err_to_name(e));}
+}
+static void modem_pm_request(bool boost){
+    if(!cpu_lock||boost==cpu_lock_held)return;
+    esp_err_t e=boost?esp_pm_lock_acquire(cpu_lock):esp_pm_lock_release(cpu_lock);
+    if(e==ESP_OK)cpu_lock_held=boost;
+}
+#else
+static void modem_pm_init(void){ESP_LOGW(TAG,"DFS disabled in sdkconfig; enable CONFIG_PM_ENABLE for v1.4");}
+static void modem_pm_request(bool boost){(void)boost;}
+#endif
+static bool modem_radio_transition(void){
+    return st.wifi==PRB_SCANNING||st.wifi==PRB_CONNECTING||st.ble==PRB_STARTING||
+        st.ble==PRB_SCANNING||st.ble==PRB_ADVERTISING||st.ble==PRB_CONNECTING;
+}
+static bool modem_socket_work(uint32_t now){
+    if(atomic_load(&dns_state)==1u)return true;
+    for(unsigned i=0;i<PR_TCP_CLIENTS;++i){
+        const pr_tcp_client_t *c=&tcp.client[i];
+        if(c->fd>=0&&(c->rx_n||c->tx_n||(uint32_t)(now-c->last)<500u))return true;
+    }
+    for(unsigned i=0;i<PRX_NET_SLOTS;++i){
+        const prx_socket_t *s=&net_v1.s[i];
+        if(s->id&&(s->state==PRX_NET_CONNECTING||s->state==PRX_NET_HANDSHAKE||
+            s->tx_pending||s->rx_valid))return true;
+    }
+    return false;
+}
+static bool modem_pm_work(uint32_t now){
+    return modem_radio_transition()||modem_socket_work(now)||baud_switch_pending||
+        baud_unconfirmed||rgb_test_active||prb_cpu_tail(&cpu_tail,now);
+}
 
 /* Native ESP-IDF RMT: one RGB/GRB pixel, no managed component or download. */
 static esp_err_t rgb_write(uint8_t preset,bool bright){
@@ -403,19 +454,21 @@ static uint8_t standby(void){
  * actually been followed by a valid HELLO. */
 static uint8_t prepare_sleep(void){
     if(!(st.caps&PRB_CAP_LIGHT_SLEEP))return PRB_UNSUPPORTED;
-    uint8_t r=standby();if(r!=PRB_OK){st.last_wake=PRB_WAKE_REJECTED;return r;}
+    uint8_t r=standby();if(r!=PRB_OK){st.last_wake=PRB_WAKE_REJECTED;prb_suspend_fail(&suspend_retry,now_ms());return r;}
     esp_err_t e=uart_set_wakeup_threshold(BR_UART,3);
     if(e==ESP_OK)e=esp_sleep_enable_uart_wakeup(BR_UART);
     if(e==ESP_OK)e=esp_sleep_enable_timer_wakeup(prb_recovery_us(&sleep_policy));
     if(e!=ESP_OK){
         (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_UART);
         (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-        st.last_wake=PRB_WAKE_REJECTED;return fail(e);
+        st.last_wake=PRB_WAKE_REJECTED;prb_suspend_fail(&suspend_retry,now_ms());return fail(e);
     }
+    suspend_retry.pending=false; /* keep backoff until actual sleep succeeds */
     sleep_armed=true;sleep_due=now_ms()+PRB_SLEEP_GUARD_MS;
     st.power=PRB_LIGHT_SLEEP;return PRB_OK;
 }
 static void cancel_sleep(void){
+    prb_suspend_clear(&suspend_retry); /* a fresh valid host frame wins */
     if(!sleep_armed)return;
     sleep_armed=false;st.power=PRB_STANDBY;
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_UART);
@@ -437,6 +490,7 @@ static void sleep_update(void){
         }
         memset(&parser,0,sizeof parser); /* only expired fragment, RX queue untouched */
         sleep_armed=false;
+        modem_pm_request(false);
         e=esp_light_sleep_start();
     }
     sleep_armed=false;
@@ -446,8 +500,10 @@ static void sleep_update(void){
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     if(e!=ESP_OK){
         st.last_wake=PRB_WAKE_REJECTED;st.result=fail(e);
+        prb_suspend_fail(&suspend_retry,now_ms());
         ESP_LOGW(TAG,"Light sleep rejected: %s",esp_err_to_name(e));return;
     }
+    prb_suspend_clear(&suspend_retry);
     esp_sleep_wakeup_cause_t cause=esp_sleep_get_wakeup_cause();
     st.result=PRB_OK;st.error=0;
     if(cause==ESP_SLEEP_WAKEUP_UART){
@@ -667,7 +723,8 @@ static void modem_event_tick(uint32_t now){
     }
 }
 void app_main(void){
-    ESP_LOGI(TAG,"PicoRem Wireless Modem 1.3 startup");
+    ESP_LOGI(TAG,"PicoRem Wireless Modem 1.4 startup");
+    modem_pm_init();
     radio_led_reset(&led,now_ms());
     esp_err_t e=rgb_init();
     if(e!=ESP_OK){st.caps&=(uint8_t)~PRB_CAP_RGB;st.error=(uint32_t)e;ESP_LOGE(TAG,"RGB init: %s",esp_err_to_name(e));}
@@ -703,7 +760,12 @@ void app_main(void){
         /* Wait for the first byte, not an entire fixed-length block.
            Drain available bytes immediately. One tick is also the idle
            socket-service bound, even when FreeRTOS runs at 100 Hz. */
-        uint8_t in[256];int n=uart_read_bytes(BR_UART,in,1,1);
+        /* Idle/standby without a listener does not need a tick-rate
+         * polling loop. UART driver wakes immediately on received data.
+         * Keep the original one-tick deadline with any radio or sleep arm. */
+        bool urgent=wifi_initialized||ble_initialized||sleep_armed||
+            baud_switch_pending||baud_unconfirmed||rgb_test_active;
+        uint8_t in[256];int n=uart_read_bytes(BR_UART,in,1,urgent?1:2);
         if(n==1){
             size_t available=0;
             if(uart_get_buffered_data_len(BR_UART,&available)==ESP_OK&&available){
@@ -712,7 +774,7 @@ void app_main(void){
                 if(more>0)n+=more;
             }
         }
-        if(n>0)prb_sleep_note_rx(&sleep_policy,now_ms());
+        if(n>0){prb_sleep_note_rx(&sleep_policy,now_ms());prb_cpu_note(&cpu_tail,now_ms());modem_pm_request(true);}
         for(int i=0;i<n;i++){
             prb_stream_frame_t stream;
             if(!prb_stream_feed(&parser,in[i],now_ms(),&stream)||(stream.op&0x80u))continue;
@@ -777,15 +839,28 @@ void app_main(void){
             if(f.op==PRB_WIFI_CONNECT||f.op==PRB_EXT){memset(&f,0,sizeof f);memset(parser.raw,0,sizeof parser.raw);}
         }
         wifi_update();ble_update();modem_listener_tick(now_ms());prb_tcp_tick(&tcp,now_ms());prx_net_tick(now_ms());prx_baud_tick(now_ms());led_update();modem_event_tick(now_ms());
-        if(!sleep_armed&&prb_sleep_grace_expired(&sleep_policy,now_ms())){
+        modem_pm_request(!sleep_armed&&modem_pm_work(now_ms()));
+        if(!sleep_armed&&prb_suspend_due(&suspend_retry,now_ms())){
+            /* A sleep rejection or failed shutdown is not a new 30/120s
+             * lease. Retry without reopening radios or touching credentials. */
+            uint8_t r=(st.caps&PRB_CAP_LIGHT_SLEEP)?prepare_sleep():standby();
+            st.result=r;lease=now_ms();
+            if(!(st.caps&PRB_CAP_LIGHT_SLEEP)){
+                if(r==PRB_OK)prb_suspend_clear(&suspend_retry);
+                else prb_suspend_fail(&suspend_retry,lease);
+            }
+        }
+        if(!sleep_armed&&!suspend_retry.pending&&prb_sleep_grace_expired(&sleep_policy,now_ms())){
             /* A noise-only wake is not a 30-second active radio session. */
             st.result=prepare_sleep();lease=now_ms();
         }
-        if(!sleep_armed&&(uint32_t)(now_ms()-lease)>=(modem_attached&&bridge_baud==PRB_BAUD?PRX_MODEM_HOST_LOST_MS:PRB_LEASE_MS)){
+        if(!sleep_armed&&!suspend_retry.pending&&(uint32_t)(now_ms()-lease)>=(modem_attached&&bridge_baud==PRB_BAUD?PRX_MODEM_HOST_LOST_MS:PRB_LEASE_MS)){
             if(bridge_baud!=PRB_BAUD){(void)uart_set_baudrate(BR_UART,PRB_BAUD);bridge_baud=PRB_BAUD;}baud_switch_pending=baud_unconfirmed=false;
             st.result=(st.caps&PRB_CAP_LIGHT_SLEEP)?prepare_sleep():standby();
             ESP_LOGI(TAG,"Bridge lease expired, power result=%u",st.result);
             lease=now_ms();
+            if(st.result!=PRB_OK&&!(st.caps&PRB_CAP_LIGHT_SLEEP))
+                prb_suspend_fail(&suspend_retry,lease);
         }
         sleep_update();
     }

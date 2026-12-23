@@ -1833,6 +1833,8 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             else if(s->dormant.status==PR_DORMANT_USB)snprintf(str,sizeof str,"Deep sleep: battery only");
             else if(s->dormant.status==PR_DORMANT_TOUCH_OFFLINE)snprintf(str,sizeof str,"Deep sleep: touch offline");
             else if(s->dormant.status==PR_DORMANT_BUSY)snprintf(str,sizeof str,"Deep sleep: service busy");
+            else if(s->dormant.status==PR_DORMANT_MODEM)snprintf(str,sizeof str,"Deep sleep: modem active");
+            else if(s->dormant.status==PR_DORMANT_STORAGE)snprintf(str,sizeof str,"Deep sleep: settings pending");
             else if(s->dormant.status==PR_DORMANT_INPUT)snprintf(str,sizeof str,"Deep sleep: input held");
             else snprintf(str,sizeof str,"Deep sleep: automatic on battery");
             nested_heading("Power & battery",str);
@@ -1901,7 +1903,7 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             footer(NULL); break;
         case UI_IR_BLASTER: blaster_draw(s);break;
         case UI_SYSTEM:
-            nested_heading("System info","PicoRem RC2 / 0.19.0");
+            nested_heading("System info","PicoRem RC2 / 0.20.2");
             system_data(s);
             system_network(s);
             list_card(250,29,"Retry touch probe",NULL,true,false);
@@ -2352,6 +2354,6 @@ void diag_ui_splash(void) {
     centered(120,226,&font_small,"UNIVERSAL REMOTE",muted,bg);
     display_fill(104,250,32,2,iris);
     centered(120,285,&font_small,"Darkone Customs",muted,bg);
-    for(unsigned phase=1;phase<=5u;++phase){boot_art_frame(phase);sleep_ms(36);}
+    for(unsigned phase=1;phase<=5u;++phase){boot_art_frame(phase);display_flush();sleep_ms(36);}
     sleep_ms(120);
 }

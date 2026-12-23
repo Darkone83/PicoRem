@@ -92,6 +92,7 @@ static inline void prb_hw_tx_service(prb_link_t *l,uint32_t now){
 #endif
 /* Keep the pins high impedance unless a powered module is explicitly linked. */
 static bool prb_uart_active;
+static uint32_t prb_shutdown_retries,prb_shutdown_unconfirmed;
 /* Physical UART activation and its IRQ always run on the transport core. */
 static inline void prb_hw_activate_uart(void){
     uart_init(PRB_UART,PRB_BAUD);
@@ -133,7 +134,14 @@ static inline bool prb_hw_service_ex(prb_link_t *l,uint32_t now,bool wanted,bool
     l->rx_overruns=prb_rx_dropped;l->uart_errors=prb_uart_errors;
 #endif
     if(!prb_baud_busy(l))changed|=prb_expire(l,now);
-    if(l->closing&&!l->pending){prb_hw_close(l);return true;}
+    if(l->closing&&!l->pending){
+        if(prb_shutdown_ok(l)){prb_hw_close(l);return true;}
+        if(prb_shutdown_retry(l)){
+            l->closing=false;l->close_retry_at=now+250u;++prb_shutdown_retries;
+            return true;
+        }
+        ++prb_shutdown_unconfirmed;prb_hw_close(l);return true;
+    }
     if(pause&&!prb_baud_busy(l))return changed;
     if(!wanted||l->close_requested){l->queued_op=0;l->close_requested=true;fast=false;}
     if(l->queued_op==PRB_POWER&&l->queued_value!=PRB_ACTIVE)fast=false;
@@ -141,9 +149,13 @@ static inline bool prb_hw_service_ex(prb_link_t *l,uint32_t now,bool wanted,bool
     if(prb_baud_tick(l,now,fast,prb_hw_set_baud))return changed||phase!=l->baud_phase||baud!=l->baud;
     if(l->close_requested){
         if(!l->pending){
-            if(!l->online||l->sleeping){prb_hw_close(l);return true;}
+            if(!l->online||l->sleeping){
+                if(!l->sleeping)++prb_shutdown_unconfirmed;
+                prb_hw_close(l);return true;
+            }
+            if(l->close_attempts&&!prb_due(now,l->close_retry_at))return changed;
             const uint8_t mode=(l->remote.caps&PRB_CAP_LIGHT_SLEEP)?PRB_LIGHT_SLEEP:PRB_STANDBY;
-            (void)prb_request(l,PRB_POWER,&mode,1,now);l->closing=true;
+            if(prb_request(l,PRB_POWER,&mode,1,now)){l->closing=true;++l->close_attempts;}
         }
         return changed;
     }
