@@ -1,0 +1,25 @@
+# Generated build output and local configuration
+**/build/
+**/target/
+**/dist/
+**/workspace/
+**/.vscode/
+**/__pycache__/
+**/managed_components/
+**/sdkconfig
+**/sdkconfig.old
+**/CMakeUserPresets.json
+*.uf2
+*.elf
+*.map
+*.dis
+*.pru
+*.pyc
+*.user
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.*
+.DS_Store
+Thumbs.db

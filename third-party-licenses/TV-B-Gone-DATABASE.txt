@@ -1,0 +1,15 @@
+TV-B-Gone v1.2 infrared timing database
+Copyright 2009 Mitch Altman and Limor Fried; includes code from Kevin
+Timmerman and Damien Good.
+Original source: https://github.com/adafruit/TV-B-Gone-kit/blob/master/firmware/WORLDcodes.c
+Original Git blob: c5db2cae8b7827174141a91852b3e64113921693
+Original firmware license: Creative Commons Attribution-ShareAlike 2.5.
+https://creativecommons.org/licenses/by-sa/2.5/
+https://creativecommons.org/licenses/by-sa/2.5/legalcode
+
+The derived file src/ir_blaster_db.h is distributed under that same license.
+Changes: expand packed timing indices into 10-us mark/space units, retain
+original region order, omit 18 non-carrier-modulated records (2 NA, 16 EU),
+and store carrier frequency in Hz and offsets in a portable C table.
+The playback engine validates each record using PicoRem's existing timing
+and electrical limits. This attribution applies to the derived database.

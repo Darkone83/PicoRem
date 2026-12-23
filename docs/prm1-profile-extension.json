@@ -1,0 +1,39 @@
+{
+  "wire_version": 1,
+  "layout_version": 1,
+  "firmware_minimum": [
+    0,
+    6,
+    0
+  ],
+  "capabilities": {
+    "PROFILE": 8,
+    "PROFILE_PERSIST": 16
+  },
+  "opcodes": {
+    "BEGIN_UPLOAD": 4,
+    "WRITE_CHUNK": 5,
+    "END_UPLOAD": 6,
+    "ABORT_UPLOAD": 7,
+    "GET_PROFILE": 33
+  },
+  "image": {
+    "magic": "PDP1",
+    "schema": 1,
+    "header": "<4sHH32s15BB",
+    "record_header": "<24sHH",
+    "max_commands": 64,
+    "max_bytes": 36864,
+    "max_chunk_bytes": 1024,
+    "timeout_ms": 30000
+  },
+  "flash": {
+    "slot_offsets": [
+      13500416,
+      13565952
+    ],
+    "slot_bytes": 65536,
+    "commit_page_bytes": 256
+  },
+  "profile_info": "<IIIHBB32s"
+}

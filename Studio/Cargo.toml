@@ -1,0 +1,28 @@
+[package]
+name = "picorem-studio"
+version = "0.5.0"
+default-run = "picorem-studio"
+edition = "2021"
+rust-version = "1.90"
+description = "Native desktop configuration software for PicoRem"
+license = "GPL-3.0-only"
+[dependencies]
+eframe = { version = "=0.29.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+crc32fast = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "bmp"] }
+rfd = "0.15"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+csv = "1.4.0"
+base64 = "0.23.1"
+ureq = "2"
+roxmltree = "0.21.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_Security"] }

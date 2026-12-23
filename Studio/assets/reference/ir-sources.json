@@ -1,0 +1,81 @@
+{
+  "community": {
+    "key": "community",
+    "label": "Community Flipper-IRDB",
+    "repo": "Lucaslhm/Flipper-IRDB",
+    "branch": "main",
+    "adapter": "flipper",
+    "license": "Repository declares CC0-1.0; check per-record provenance"
+  },
+  "irdb": {
+    "key": "irdb",
+    "label": "IRDB native CSV (license review)",
+    "repo": "probonopd/irdb",
+    "branch": "master",
+    "adapter": "csv",
+    "license": "IRDB custom license: https://github.com/probonopd/irdb/blob/master/LICENSE.md; check source terms before distributing data"
+  },
+  "lirc": {
+    "key": "lirc",
+    "label": "LIRC configuration mirror",
+    "repo": "probonopd/lirc-remotes",
+    "branch": "master",
+    "adapter": "lirc",
+    "license": "SourceForge LIRC configuration mirror; per-file license review required"
+  },
+  "openinfrared": {
+    "key": "openinfrared",
+    "label": "OpenInfrared Pronto JSON",
+    "repo": "openinfrared/database",
+    "branch": "main",
+    "adapter": "openinfrared",
+    "license": "GPL-2.0 repository; review before redistribution"
+  },
+  "girr": {
+    "key": "girr",
+    "label": "GirrLib",
+    "repo": "bengtmartensson/GirrLib",
+    "branch": "master",
+    "adapter": "girr",
+    "license": "Public domain unless otherwise stated; per-file review required"
+  },
+  "smartir": {
+    "key": "smartir",
+    "label": "SmartIR (IR-only JSON)",
+    "repo": "smartHomeHub/SmartIR",
+    "branch": "master",
+    "adapter": "smartir",
+    "license": "MIT repository; review contributed signal provenance"
+  },
+  "irplus": {
+    "key": "irplus",
+    "label": "irplus (raw and Pronto XML)",
+    "repo": "irplus-remote/irplus-codes.github.io",
+    "branch": "master",
+    "adapter": "irplus",
+    "license": "Community contributions; review source rights before distribution"
+  },
+  "jp1": {
+    "key": "jp1",
+    "label": "JP1 Device Upgrades",
+    "repo": "hifiremote/deviceupgrades",
+    "branch": "main",
+    "adapter": "jp1_online",
+    "license": "Community JP1 file-section mirror; no repository-wide redistribution license verified; check per-file permissions; do not redistribute without authorization"
+  },
+  "official": {
+    "key": "official",
+    "label": "Official Flipper IRDB",
+    "repo": "flipperdevices/IRDB",
+    "branch": "dev",
+    "adapter": "official",
+    "license": "Repository declares MIT; check per-record provenance"
+  },
+  "harmony": {
+    "label": "Logitech Harmony IR archive",
+    "repo": "pickysysadmin/logitech-harmony-ir-archive",
+    "branch": "main",
+    "adapter": "harmony",
+    "license": "Review per-source rights before redistribution"
+  }
+}
