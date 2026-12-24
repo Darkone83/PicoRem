@@ -1,4 +1,4 @@
-# PicoRem RP2040 firmware — r0.20.2
+# PicoRem RP2040 firmware — r0.22.2
 
 The primary controller owns the touchscreen UI, infrared transmission, physical keys, profile storage, power management, USB configuration and the local network application.
 
@@ -25,20 +25,34 @@ On Linux, use `export PICO_SDK_PATH=/path/to/pico-sdk` and the same CMake comman
 
 The project produces:
 
-- `build/picorem_test.uf2` — USB BOOTSEL installation image.
-- `build/picorem_test.bin` — raw firmware image.
-- `build/picorem_test.pru` — versioned wireless-update package built automatically by `tools/make_update.py`.
+- `build/picorem.uf2` — USB BOOTSEL installation image.
+- `build/picorem.bin` — raw firmware image.
+- `build/picorem.pru` — versioned wireless-update package built automatically by `tools/make_update.py`.
 
 ## Install
+
+Download the matching prebuilt UF2 or PRU from [GitHub Releases](https://github.com/darkone83/picorem/releases), or build the images yourself. No SDK is needed to install a prebuilt image. Back up your profiles in Studio before updating.
 
 For the initial installation, hold BOOTSEL while connecting USB, then copy the UF2 image onto the RP2040 mass-storage volume. The remote restarts automatically. Use the provided 16 MiB flash configuration; do not substitute a standard 2 MiB board without adapting the hardware and flash layout.
 
 For subsequent updates, use the RP2040 UF2 installation path or [Studio's wireless update workflow](../docs/getting-started.md). Use the generated PRU for wireless updates.
 
+## Device control
+
+IR transmission and IR blaster operation use the dual emitters. The current PCB is transmit-only; Studio can import and manage external IR command data. The revised firmware does not require an IR receiver circuit.
+
+With [ESP32-S3 Modem v1.7](../ESP32-S3/README.md), profiles can route commands to Wi-Fi/UDP, supported BLE GATT endpoints, BLE HID hosts and MQTT brokers alongside IR. The RP2040 owns the user interface, physical key and gesture dispatch, activity sequences, profile storage and power schedule. The modem owns network/radio sessions, BLE pairing and MQTT TCP/TLS publishing.
+
+Configure MQTT broker slots through **Settings → Connections → MQTT** on the remote or [Studio](../Studio/README.md) over USB. MQTT commands name a configured slot, topic, QoS and payload. MQTT is a one-shot action; no hold-repeat is generated.
+
 ## References
 
 - [Pico SDK](https://github.com/raspberrypi/pico-sdk/tree/2.3.1)
 - [Hardware requirements](../docs/hardware.md)
+- [PCB and fabrication](../PCB/README.md)
+- [ESP32-S3 modem](../ESP32-S3/README.md)
+- [Studio](../Studio/README.md)
+- [Getting started](../docs/getting-started.md)
 - [Architecture and protocol references](../docs/architecture.md)
 - [Third-party notices](../third-party-licenses/README.md)
 
@@ -78,7 +92,7 @@ threshold.
 Deep sleep is available on battery power after pending operations have
 finished and the network has had time to become quiet. The RP2040 suspends
 its LCD, touch, ADC, SPI and UART activity, parks Core 1 and stops its main
-clock sources. The touch controller is held in reset. USB and firmware
+clock sources. The touch controller is held in reset. On waking from dormant mode, the firmware restores its GPIO receivers and I²C state, clears stale contacts, checks controller readiness at safe speed and uses bounded recovery retries if needed. USB and firmware
 update activity prevent dormant entry. Press a physical button to wake
 before using USB or Wi-Fi configuration. The modem controls its own radio
 and power states using the existing UART protocol.
