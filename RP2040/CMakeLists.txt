@@ -20,10 +20,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(PICO_BOARD pico CACHE STRING "Board type")
 include(pico_sdk_import.cmake)
-project(picorem_test C CXX ASM)
+project(picorem C CXX ASM)
 pico_sdk_init()
 
-add_executable(picorem_test
+add_executable(picorem
     src/main.c
     src/flash_layout.c
     src/display.c
@@ -31,10 +31,10 @@ add_executable(picorem_test
     src/touch_logic.c
     src/diag_ui.c
 )
-target_include_directories(picorem_test PRIVATE src)
+target_include_directories(picorem PRIVATE src)
 # Standard Pico board, fitted 16 MiB W25Q128. APP linker limit remains 2 MiB.
-target_compile_definitions(picorem_test PRIVATE PICO_FLASH_SIZE_BYTES=16777216)
-target_link_libraries(picorem_test PRIVATE
+target_compile_definitions(picorem PRIVATE PICO_FLASH_SIZE_BYTES=16777216)
+target_link_libraries(picorem PRIVATE
     pico_stdlib
     pico_multicore
     hardware_flash
@@ -47,21 +47,21 @@ target_link_libraries(picorem_test PRIVATE
     hardware_clocks
     hardware_uart
 )
-pico_enable_stdio_uart(picorem_test 0)
-pico_enable_stdio_usb(picorem_test 1)
-pico_add_extra_outputs(picorem_test)
+pico_enable_stdio_uart(picorem 0)
+pico_enable_stdio_usb(picorem 1)
+pico_add_extra_outputs(picorem)
 
 # Generate the PicoRem network-update package after the SDK's .bin output.
 # Use the VS Code-selected Python interpreter; no new tools or dependencies.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(PICOREM_UPDATE_PACKER "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_update.py")
 # Script edits must also invalidate the linked output under Ninja.
-set_property(TARGET picorem_test APPEND PROPERTY LINK_DEPENDS "${PICOREM_UPDATE_PACKER}")
-add_custom_command(TARGET picorem_test POST_BUILD
-    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/picorem_test.pru"
+set_property(TARGET picorem APPEND PROPERTY LINK_DEPENDS "${PICOREM_UPDATE_PACKER}")
+add_custom_command(TARGET picorem POST_BUILD
+    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/picorem.pru"
     COMMAND "${Python3_EXECUTABLE}" "${PICOREM_UPDATE_PACKER}"
-        --input "$<TARGET_FILE_DIR:picorem_test>/picorem_test.bin"
-        --output "$<TARGET_FILE_DIR:picorem_test>/picorem_test.pru"
+        --input "$<TARGET_FILE_DIR:picorem>/picorem.bin"
+        --output "$<TARGET_FILE_DIR:picorem>/picorem.pru"
     COMMENT "Packaging PicoRem wireless firmware update (.pru)"
     VERBATIM
 )
