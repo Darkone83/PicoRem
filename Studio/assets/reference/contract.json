@@ -1,0 +1,7 @@
+{
+  "wire_version":1,"layout_version":1,"firmware_version":[0,1,0],"hardware_version":[1,0],
+  "max_payload":4096,"frame_idle_timeout_ms":1000,"flash_bytes":16777216,"sram_bytes":270336,
+  "opcodes":{"GET_INFO":1,"GET_PARTITIONS":2,"READ_PARTITION":3,"BEGIN_UPLOAD":4,"WRITE_CHUNK":5,"END_UPLOAD":6,"ABORT_UPLOAD":7,"IR_TRANSMIT":8,"IR_LEARN_START":9,"IR_LEARN_READ":10,"IR_LEARN_STOP":11,"GET_STATUS":12,"REBOOT":13,"ENTER_BOOTSEL":14},
+  "statuses":{"OK":0,"BAD_FRAME":1,"UNSUPPORTED":2,"BAD_ARGUMENT":3,"OUT_OF_BOUNDS":4,"BUSY":5,"BAD_CRC":6,"FLASH_ERROR":7,"BAD_STATE":8,"NO_SPACE":9,"INCOMPATIBLE_VERSION":10,"TIMEOUT":11},
+  "partitions":[{"id":1,"name":"APP","offset":0,"size":2097152,"policy":1},{"id":2,"name":"ASSETS","offset":2097152,"size":4194304,"policy":2},{"id":3,"name":"IRDB","offset":6291456,"size":7340032,"policy":2},{"id":4,"name":"LEARNED","offset":13631488,"size":2097152,"policy":3},{"id":5,"name":"CONFIG","offset":15728640,"size":1048576,"policy":3}]
+}

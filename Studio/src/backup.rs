@@ -383,6 +383,9 @@ pub fn encode_python(s: &Snapshot) -> Result<Vec<u8>> {
                 .into(),
         );
     }
+    if s.profiles.iter().any(|b| crate::layout::base_info(b).is_ok_and(|i| i.routes.iter().any(|r| matches!(*r, crate::ble_hid::ROUTE | crate::mqtt::ROUTE)))) {
+        return Err("Python Studio cannot read BLE HID or MQTT profiles; use native device backup".into());
+    }
     let p = PythonSnapshot {
         format: "PicoRem-device-1".into(),
         profiles: s

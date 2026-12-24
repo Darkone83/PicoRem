@@ -212,6 +212,11 @@ fn group(name: &str, origin: Origin) -> Group {
     }
 }
 
+/// Presentation-only grouping shared by the library and the layout planner.
+pub fn catalog_command_group(name: &str) -> &'static str {
+    group(name, Origin::Primary).name()
+}
+
 fn readable(name: &str) -> String {
     // Bound known aliases to familiar, compact captions. For unknown
     // commands keep the actual source name (with only KEY_ decoration removed).
@@ -307,7 +312,7 @@ fn button(info: &layout::BaseInfo, index: usize, label: String, x: u8, y: u8, w:
     result.h = h;
     result.font = 0;
     result.icon = command_icon(&info.names[index]);
-    result.repeat = info.routes[index] != 3
+    result.repeat = !matches!(info.routes[index], 3 | crate::mqtt::ROUTE)
         && ["Up", "Down", "Left", "Right", "Vol+", "Vol-", "Ch+", "Ch-"]
             .iter().any(|key| matches(key, &info.names[index]));
     result.label = label;
@@ -393,7 +398,7 @@ fn navigation_page(
                     pad.gesture[g] = index as u8;
                 }
             }
-            pad.repeat = pad.gesture[..4].iter().all(|&a| a == 255 || info.routes[a as usize] != 3);
+            pad.repeat = pad.gesture[..4].iter().all(|&a| a == 255 || !matches!(info.routes[a as usize], 3 | crate::mqtt::ROUTE));
             widgets.push(pad);
         } else {
             for (n, (name, x, y)) in [

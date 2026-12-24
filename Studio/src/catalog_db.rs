@@ -281,6 +281,21 @@ fn ranked_family(
     };
     let mut vals: Vec<String> = vec![];
     let mut clauses = vec![];
+    // Apply transport before counting, duplicate grouping, pagination and
+    // related-model fallback. Keep legacy/default queries byte-compatible.
+    use crate::discovery::Transport;
+    let hid = "(lower(coalesce(source,'')) IN (?,?) OR lower(coalesce(category,''))='ble hid')";
+    let mqtt = "(lower(coalesce(source,'')) IN (?,?) OR lower(coalesce(category,''))='mqtt')";
+    let selected = match s.transport {
+        Transport::Any => vec![],
+        Transport::Infrared => vec![(format!("NOT {hid}"), crate::ble_hid::SOURCE), (format!("NOT {mqtt}"),crate::mqtt::SOURCE)],
+        Transport::Bluetooth => vec![(hid.into(),crate::ble_hid::SOURCE)],
+        Transport::Mqtt => vec![(mqtt.into(),crate::mqtt::SOURCE)],
+    };
+    for (pred, source) in selected {
+        clauses.push(pred);
+        vals.push(source.into()); vals.push(format!("local-studio:{source}"));
+    }
     if !s.category.is_empty() {
         let mut stmt = db
             .prepare("SELECT DISTINCT category FROM models WHERE category IS NOT NULL")
@@ -1144,6 +1159,49 @@ mod backup_tests {
         db.execute_batch("CREATE TABLE models(id TEXT PRIMARY KEY,source TEXT,revision TEXT,path TEXT,category TEXT,brand TEXT,model TEXT,commands TEXT,command_names TEXT,license TEXT); CREATE TABLE extra (note TEXT); INSERT INTO extra VALUES ('source metadata');").unwrap();
         db.execute("INSERT INTO models VALUES ('id','fixture','rev','path','TV','Test',?1,'[]','','terms')", [model]).unwrap();
     }
+    #[test]
+    fn library_transport_filters_before_count_and_duplicate_grouping() {
+        use crate::discovery::{Search, Transport};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("library.db");
+        fixture(&path, "IR");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE duplicate_index(id TEXT PRIMARY KEY,identity TEXT NOT NULL)").unwrap();
+        for n in 0..105 {
+            db.execute("INSERT INTO models VALUES (?1,'fixture','rev','path','TV','Test',?2,'[]','Power','terms')", params![format!("ir{n:03}"),format!("IR {n:03}")]).unwrap();
+        }
+        for (id, source, category) in [
+            ("hid-a", crate::ble_hid::SOURCE, "BLE HID"),
+            ("hid-b", "local-studio:picorem-ble-hid", "BLE HID"),
+            ("hid-c", "other-source", "BLE HID"),
+            ("mqtt-a", crate::mqtt::SOURCE, "MQTT"),
+            ("mqtt-b", "local-studio:picorem-mqtt", "Imported"),
+            ("mqtt-c", "custom", "MQTT"),
+        ] {
+            db.execute("INSERT INTO models VALUES (?1,?2,'rev','path',?3,'Test','BLE','[]','Power','terms')", params![id,source,category]).unwrap();
+        }
+        db.execute_batch("INSERT INTO duplicate_index VALUES ('id','shared'),('hid-a','shared'),('hid-b','shared')").unwrap();
+        drop(db);
+        let ir = Search { transport: Transport::Infrared, collapse:true, ..Default::default() };
+        let page=discover(&path,&ir).unwrap();
+        assert_eq!(page.count,106);
+        assert_eq!(page.rows.len(),100);
+        assert!(page.rows.iter().all(|r| ir.transport.accepts(&r.source,&r.category)));
+        let second=discover(&path,&Search {offset:100,..ir.clone()}).unwrap();
+        assert_eq!(second.rows.len(),6);
+        let ble=Search {transport:Transport::Bluetooth,..ir.clone()};
+        let page=discover(&path,&ble).unwrap();
+        assert_eq!(page.count,2);
+        assert!(page.rows.iter().all(|r| ble.transport.accepts(&r.source,&r.category)));
+        assert_eq!(discover(&path,&Search {collapse:false,..ble.clone()}).unwrap().count,3);
+        assert_eq!(discover(&path,&Search {query:"Power".into(),..ble}).unwrap().count,2);
+        let mq=Search {transport:Transport::Mqtt,query:"Power".into(),..ir.clone()};
+        let page=discover(&path,&mq).unwrap();
+        assert_eq!(page.count,3);
+        assert!(page.rows.iter().all(|r| mq.transport.accepts(&r.source,&r.category)));
+        assert_eq!(discover(&path,&Search {collapse:true,..Default::default()}).unwrap().count,110);
+    }
+
     #[test]
     fn snapshot_retains_all_tables_and_previous_database() {
         let d = tempfile::tempdir().unwrap();

@@ -37,6 +37,8 @@
 /* Validation only; this bit does not advertise install/render support. */
 #define PRM_CAP_PDP4_VALIDATE 2097152u
 #define PRM_CAP_PDP4_INSTALL 4194304u
+#define PRM_CAP_HID_ROUTE 8388608u
+#define PRM_CAP_MQTT_ROUTE 16777216u
 #define PRM_PDP4_LIMITS 66u
 #define PRM_PDP4_BEGIN 67u
 #define PRM_PDP4_CHUNK 68u
@@ -202,7 +204,7 @@ static inline size_t prm_reply(prm_parser_t *p,uint32_t now,const prm_context_t 
     } else if(op==PRM_GET_INFO||op==PRM_GET_PARTITIONS||op==PRM_GET_STATUS||op==PRM_GET_BATTERY){
         if(len)status=PRM_BAD_ARGUMENT;
         else if(op==PRM_GET_INFO){
-            const uint16_t a[]={1,1,0,0,20,2,1,1};
+            const uint16_t a[]={1,1,0,0,22,1,1,1};
             const uint32_t b32[]={PRM_CAP_INSPECT|PRM_CAP_TX|PRM_CAP_BATTERY|ctx->profile_caps,16777216u,270336u,PRM_MAX_PAYLOAD};
             for(unsigned i=0;i<8;++i,n+=2)prm_put16(d+n,a[i]);
             for(unsigned i=0;i<4;++i,n+=4)prm_put32(d+n,b32[i]);

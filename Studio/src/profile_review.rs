@@ -61,7 +61,7 @@ fn signal(p: &Project, i: &layout::BaseInfo, index: u8) -> Option<Signal> {
     device::signal(&p.base, i, index)
 }
 fn describe_signal(s: &Signal) -> String {
-    let route = match s.1 { 0 => "IR", 1 => "UDP", 2 => "BLE", 3 => "Sequence", _ => "Unknown" };
+    let route = match s.1 { 0 => "IR", 1 => "UDP", 2 => "BLE GATT", 3 => "Sequence", 4 => "BLE HID", 5 => "MQTT", _ => "Unknown" };
     format!("{} · {} · {:08X}", s.0, route, crc32fast::hash(&s.2))
 }
 fn name(s: &Option<Signal>) -> String {

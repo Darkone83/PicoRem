@@ -150,7 +150,9 @@ impl Simulator {
         let route = match i.routes[index as usize] {
             0 => "IR",
             1 => "UDP",
-            2 => "BLE",
+            2 => "BLE GATT",
+            4 => "BLE HID",
+            5 => "MQTT",
             _ => return Err("Expected a leaf command".into()),
         };
         Ok(format!("{} / {} [{route}]", p.name, name))
@@ -195,7 +197,7 @@ impl Simulator {
         } else {
             let message = format!("{label}: {}", Self::command(p, index)?);
             self.event(&message);
-            if hold.repeat {
+            if hold.repeat && route != crate::mqtt::ROUTE {
                 self.held = Some(Held {
                     next: self.now + hold.delay_ms.clamp(100, 5000) as u64,
                     interval: hold.interval_ms.clamp(100, 5000) as u64,

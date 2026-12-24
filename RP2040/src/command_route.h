@@ -2,6 +2,7 @@
 #define PR_COMMAND_ROUTE_H
 #include "profile_logic.h"
 #include "bridge_link.h"
+#include "mqtt_route.h"
 
 /* A single logical radio command owns the bridge until acknowledged or failed.
  * No retries of a UDP datagram or GATT write after an uncertain outcome.
@@ -11,20 +12,37 @@
 typedef struct {
     bool active,waiting,wifi_tried,ble_tried,ble_off_tried,verified,modem_target;
     uint8_t type,seq,op,sub,len,data[128];
-    uint32_t started;
+    uint32_t started,hid_due,hid_token;
+    bool hid_started;
+    uint8_t hid_stage,hid_checks;
+    pr_mqtt_job_t mqtt;
 } pr_route_t;
 #include "wifi_session.h"
-static inline void pr_route_cancel(pr_route_t *r){memset(r,0,sizeof *r);}
+static inline void pr_route_cancel(pr_route_t *r){if(r->mqtt.active)pr_mqtt_job_reset(&r->mqtt);memset(r,0,offsetof(pr_route_t,mqtt));}
 static inline bool pr_route_request(pr_route_t *r,prb_link_t *l,uint8_t op,const uint8_t *p,uint8_t n,uint32_t now){
     if(l->queued_op||l->closing||l->close_requested||!prb_request(l,op,p,n,now))return false;
     r->waiting=true;r->seq=l->seq;r->op=op;r->sub=(op==PRB_EXT&&n)?p[0]:0;return true;
 }
 static inline ir_status_t pr_route_finish(pr_route_t *r,ir_status_t status){pr_route_cancel(r);return status;}
+#include "hid_route.h"
 static inline ir_status_t pr_route_step(pr_route_t *r,prb_link_t *l,const pr_wifi_session_t *wifi,
         unsigned type,const uint8_t *p,size_t n,uint32_t now){
+    if(type==PDP_ROUTE_MQTT){
+        if(!r->active){
+            if(!pdp_route_valid(type,p,n)||!pr_mqtt_start(&r->mqtt,PR_MQ_PUBLISH,p[1],p,n,now))return IR_TX_ERROR;
+            r->active=true;r->type=PDP_ROUTE_MQTT;
+        }
+        if(r->type!=type||r->mqtt.req.len!=n||memcmp(r->mqtt.req.body,p,n)){
+            if(r->mqtt.begin_sent&&!r->mqtt.terminal)l->mqtt_cancel_token=r->mqtt.token;
+            return pr_route_finish(r,IR_TX_ERROR);
+        }
+        ir_status_t result=pr_mqtt_job_step(&r->mqtt,l,wifi,now);
+        return result==IR_TX_COOLDOWN?result:pr_route_finish(r,result);
+    }
+    if(type==PDP_ROUTE_HID)return pr_hid_route_step(r,l,p,n,now);
     if(type!=PDP_ROUTE_UDP&&type!=PDP_ROUTE_BLE)return IR_TX_ERROR;
     if(!pdp_route_valid(type,p,n))return IR_TX_ERROR;
-    if(!r->active){*r=(pr_route_t){.active=true,.type=(uint8_t)type,.len=(uint8_t)n,.started=now};memcpy(r->data,p,n);}
+    if(!r->active){pr_route_cancel(r);r->active=true;r->type=(uint8_t)type;r->len=(uint8_t)n;r->started=now;memcpy(r->data,p,n);}
     if(r->type!=type||r->len!=n||memcmp(r->data,p,n)||(uint32_t)(now-r->started)>=PR_ROUTE_TIMEOUT_MS)
         return pr_route_finish(r,IR_TX_ERROR);
     if(r->waiting){

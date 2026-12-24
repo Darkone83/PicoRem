@@ -99,7 +99,7 @@ static bool lcd_tile_used[LCD_DMA_TILES],lcd_dma_claimed,lcd_dma_running;
 static unsigned lcd_head,lcd_count;
 static int lcd_dma_tx=-1,lcd_dma_rx=-1;
 static uint16_t lcd_rx_sink;
-static uint32_t lcd_dma_count,lcd_dma_deadline,lcd_dma_errors;
+static uint32_t lcd_dma_deadline;
 static bool lcd_fault;
 static void display_spi_enable(void);
 static bool display_dma_init(void){
@@ -112,8 +112,6 @@ static bool display_dma_init(void){
     return true;
 }
 bool display_busy(void){return lcd_count!=0||lcd_dma_running;}
-uint32_t display_dma_transfers(void){return lcd_dma_count;}
-uint32_t display_dma_errors(void){return lcd_dma_errors;}
 bool display_take_fault(void){bool v=lcd_fault;lcd_fault=false;return v;}
 void display_service(void){
     if(lcd_dma_running){
@@ -125,14 +123,14 @@ void display_service(void){
             gpio_put(LCD_CS,1);spi_deinit(spi0);
             lcd_dma_running=false;lcd_head=lcd_count=0;
             memset(lcd_tile_used,0,sizeof lcd_tile_used);
-            ++lcd_dma_errors;lcd_fault=true;lcd_safe=true;
+            lcd_fault=true;lcd_safe=true;
             display_spi_enable();return;
         }
         pixel_end();
         lcd_job_t *j=&lcd_jobs[lcd_head];
         if(j->tile>=0)lcd_tile_used[(unsigned)j->tile]=false;
         lcd_head=(lcd_head+1u)%LCD_DMA_QUEUE;--lcd_count;
-        lcd_dma_running=false;++lcd_dma_count;
+        lcd_dma_running=false;
     }
     while(lcd_count&&!lcd_dma_running){
         lcd_job_t *j=&lcd_jobs[lcd_head];
@@ -209,7 +207,7 @@ void display_pixels(unsigned x,unsigned y,unsigned w,unsigned h,const uint16_t *
         lcd_enqueue((lcd_job_t){x,y+at,w,count,0,(int8_t)tile});
     }
 }
-/* GP7 controls backlight; GP23 uses GPIO input IRQs, never PWM. */
+/* GP7 controls backlight. */
 static void display_apply_bl(unsigned percent){
     unsigned slice=pwm_gpio_to_slice_num(LCD_BL);
     if(percent==0u||percent>=100u){

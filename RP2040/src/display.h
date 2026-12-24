@@ -9,8 +9,6 @@ void display_service(void);
 void display_set_wait_hook(void (*hook)(void));
 void display_flush(void);
 bool display_busy(void);
-uint32_t display_dma_transfers(void);
-uint32_t display_dma_errors(void);
 bool display_take_fault(void);
 void display_fill(unsigned x, unsigned y, unsigned w, unsigned h, uint16_t rgb);
 void display_pixels(unsigned x, unsigned y, unsigned w, unsigned h, const uint16_t *pixels);

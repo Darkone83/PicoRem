@@ -385,3 +385,53 @@ pub fn theme_swatch(
     );
     response
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn atlas_matches_mockup_and_all_uvs_are_distinct() {
+        let im = image::load_from_memory(ATLAS).unwrap().to_rgba8();
+        assert_eq!(im.dimensions(), (384, 288));
+        let mut seen = std::collections::HashSet::new();
+        for (i, name) in NAMES.iter().enumerate() {
+            let r = uv(name);
+            assert!(r.min.x >= 0. && r.min.y >= 0. && r.max.x <= 1. && r.max.y <= 1.);
+            assert!(seen.insert((r.min.x.to_bits(), r.min.y.to_bits())));
+            assert!((0..48).any(|y| (0..48)
+                .any(|x| im.get_pixel((i % 8 * 48 + x) as u32, (i / 8 * 48 + y) as u32)[3] > 128)));
+        }
+    }
+    #[test]
+    fn directory_status_never_claims_match_for_stale_or_missing_bytes() {
+        let p = layout::Project::from_base(
+            &layout::make_base("Test", &[("Power".into(), 0, vec![1])]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(profile_state(&p, None), ProfileState::Local);
+        assert_eq!(profile_state(&p, Some(&[])), ProfileState::New);
+        let b = p.compile().unwrap();
+        let i = layout::base_info(&p.base).unwrap();
+        let e = Entry {
+            slot: 0,
+            kind: 0,
+            count: 1,
+            generation: 1,
+            crc: crc32fast::hash(&b),
+            size: b.len() as u32,
+            identity: p.base[i.ext + 4..i.ext + 20].try_into().unwrap(),
+            name: p.name.clone(),
+            active: true,
+        };
+        assert_eq!(
+            profile_state(&p, Some(std::slice::from_ref(&e))),
+            ProfileState::Match
+        );
+        let mut changed = p;
+        changed.pages[0].widgets[0].label = "Other".into();
+        assert_eq!(profile_state(&changed, Some(&[e])), ProfileState::Changed);
+        assert_eq!(
+            profile_state(&layout::Project::default(), None),
+            ProfileState::Draft
+        );
+    }
+}

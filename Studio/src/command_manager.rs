@@ -33,7 +33,7 @@ fn payload<'a>(p: &'a Project, i: &BaseInfo, n: usize) -> &'a [u8] {
 pub fn leaf_valid(kind: u16, b: &[u8]) -> bool {
     match kind {
         0 => crate::ir::wire_capabilities(b).is_ok(),
-        1 | 2 => interop::recover_command("Command", "wire", kind, b).is_ok(),
+        1 | 2 | 4 | 5 => interop::recover_command("Command", "wire", kind, b).is_ok(),
         _ => false,
     }
 }

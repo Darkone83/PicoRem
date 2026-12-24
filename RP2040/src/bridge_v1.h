@@ -5,7 +5,7 @@
  * subcommand byte and a bounded payload. Replies: base status, subcommand,
  * result data. All integer fields little-endian unless noted. */
 #define PRX_ABI_MAJOR 1u
-#define PRX_ABI_MINOR 2u
+#define PRX_ABI_MINOR 4u
 #define PRX_REPLY_MAX (PRB_MAX_PAYLOAD-PRB_STATUS_SIZE-1u)
 #define PRX_NET_SLOTS 4u
 #define PRX_NET_BLOCK 1536u
@@ -27,11 +27,25 @@ enum {
  PRX_BLE_EVENT=52,PRX_SERVER_CLEAR=56,PRX_SERVER_SERVICE=57,PRX_SERVER_CHAR=58,
  PRX_SERVER_VALUE=59,PRX_SERVER_NOTIFY=60,PRX_HID_ENABLE=61,PRX_HID_REPORT=62,
  PRX_BLE_ADV_START=63,PRX_BLE_MTU=64,PRX_BLE_RECONNECT=65,
- PRX_MODEM_ATTACH=66,PRX_MODEM_LAN=67,PRX_MODEM_BLE_TARGET=68,PRX_MODEM_BLE_WRITE=69
+ PRX_MODEM_ATTACH=66,PRX_MODEM_LAN=67,PRX_MODEM_BLE_TARGET=68,PRX_MODEM_BLE_WRITE=69,
+ PRX_HID_TX_START=70,PRX_HID_TX_STATUS=71,PRX_HID_TX_CANCEL=72,PRX_HID_BATTERY=73,
+ PRX_MQTT_BEGIN=74,PRX_MQTT_PART=75,PRX_MQTT_COMMIT=76,PRX_MQTT_STATUS=77,
+ PRX_MQTT_CANCEL=78,PRX_MQTT_BROKER_INFO=79,PRX_MQTT_BROKER_CLEAR=80
 };
 enum {PRX_F_TCP=1u,PRX_F_UDP=2u,PRX_F_MULTICAST=4u,PRX_F_DNS=8u,
  PRX_F_TLS=16u,PRX_F_GATT_CLIENT=32u,PRX_F_GATT_SERVER=64u,PRX_F_HID=128u,
- PRX_F_BONDS=256u,PRX_F_BAUD=512u,PRX_F_RAW_ADV=1024u,PRX_F_MODEM=4096u};
+ PRX_F_BONDS=256u,PRX_F_BAUD=512u,PRX_F_RAW_ADV=1024u,PRX_F_MODEM=4096u,PRX_F_HID_TX=8192u,PRX_F_MQTT=16384u};
+/* HID transaction extension: START token LE32, battery 0..100/255,
+ * identity (type + 6 bytes), optional selector and report (PDP route).
+ * Seven identity bytes alone means prepare-only (never sends input).
+ * STATUS/CANCEL token LE32. START/STATUS/CANCEL response: token LE32,
+ * state, reason. OK means notification submitted, not host application ACK. */
+enum {PRX_HID_PENDING=1,PRX_HID_SENT=2,PRX_HID_FAILED=3,PRX_HID_CANCELED=4,PRX_HID_PREPARED=5};
+enum {PRX_HID_ERR_NONE,PRX_HID_ERR_TIMEOUT,PRX_HID_ERR_BOND,PRX_HID_ERR_LINK,
+ PRX_HID_ERR_NOTIFY,PRX_HID_ERR_RELEASE,PRX_HID_ERR_CANCELED};
+#define PRX_HID_TX_REPLY 6u
+#define PRX_HID_TX_LIMIT_MS 12000u
+#define PRX_HID_PREPARE_LIMIT_MS 5000u
 /* Modem mode is explicitly negotiated. No changes to legacy PRB replies.
  * Event: full PRB_DETAIL snapshot + flags; never an ACK to a command.
  * Persistent listener uses a sentinel instead of a renewable lease. */

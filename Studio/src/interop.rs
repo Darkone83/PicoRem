@@ -92,6 +92,8 @@ pub fn validate_command(c: &Value) -> Result<()> {
     let good = string(&c["id"], 128)
         && string(&c["name"], 200)
         && match c["kind"].as_str() {
+            Some("hid") => crate::ble_hid::encode(c).is_ok(),
+            Some("mqtt") => crate::mqtt::encode(c).is_ok(),
             Some("udp" | "ble") => {
                 let payload = c["data_hex"].as_str().is_some_and(|s| {
                     s.is_ascii()
@@ -239,6 +241,7 @@ fn validate_model(id: &str, m: &Value) -> Result<()> {
         .ok_or("Invalid model command count")?;
     let mut seen = HashSet::new();
     for c in a {
+        if c["kind"] == "hid" || c["kind"] == "mqtt" { return Err("BLE HID and MQTT commands belong in the native catalog, not Python IR staging".into()); }
         validate_command(c)?;
         if !seen.insert(c["id"].as_str().unwrap()) {
             return Err("Duplicate command identity".into());
@@ -260,6 +263,7 @@ fn validate_ir(i: &Value) -> Result<()> {
         validate_model(id, v)?;
     }
     for (id, v) in l {
+        if v["kind"] == "hid" || v["kind"] == "mqtt" { return Err("BLE HID and MQTT cannot be stored as learned IR".into()); }
         validate_command(v)?;
         if v["id"] != id.as_str() {
             return Err("Learned command identity mismatch".into());
@@ -333,6 +337,7 @@ pub fn subset(m: &Model, selected: &[usize]) -> Result<Value> {
             return Err("Duplicate command identity; cannot stage".into());
         }
         match c["kind"].as_str() {
+            Some("hid" | "mqtt") => return Err("HID/MQTT is not supported by Python IR staging; use the native catalog and workspace backup".into()),
             Some("udp" | "ble") => {
                 if let Ok((kind, payload)) = catalog::encode(&c) {
                     let record = recover_command(
@@ -576,6 +581,8 @@ pub fn recover_command(name: &str, id: &str, kind: u16, b: &[u8]) -> Result<Valu
             c["handle"] = json!(u16le(b, 7));
             c["data_hex"] = json!(hex(&b[9..]));
         }
+        crate::mqtt::ROUTE => c = crate::mqtt::record(name, id, b)?,
+        crate::ble_hid::ROUTE => c = crate::ble_hid::record(name, id, b)?,
         _ => return Err("Unsupported wire command kind".into()),
     }
     validate_command(&c)?;
@@ -593,6 +600,9 @@ pub fn recover_command(name: &str, id: &str, kind: u16, b: &[u8]) -> Result<Valu
 /// command as an extra, every physical/nav assignment and activity sequence.
 pub fn project_python_workspace(w: &Workspace, q: &Queue) -> Result<Vec<u8>> {
     use crate::{layout, studio_tools, u16le};
+    if w.contexts.iter().any(|c| layout::base_info(&c.project.base).is_ok_and(|i| i.routes.iter().any(|r| matches!(*r, crate::ble_hid::ROUTE | crate::mqtt::ROUTE)))) {
+        return Err("Python RC2 cannot represent BLE HID or MQTT commands. Use a native workspace backup to preserve all routes.".into());
+    }
     let mut ir = w
         .legacy_ir
         .clone()

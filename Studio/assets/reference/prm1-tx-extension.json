@@ -1,0 +1,26 @@
+{
+  "wire_version": 1,
+  "layout_version": 1,
+  "firmware_minimum": [0, 5, 9],
+  "capabilities": {"INSPECT": 1, "IR_TRANSMIT": 2, "BATTERY": 4},
+  "opcodes": {"IR_TRANSMIT": 8, "GET_BATTERY": 32},
+  "ir_transmit": {
+    "request_header": "<IHH",
+    "timing_type": "<H",
+    "max_timings": 255,
+    "carrier_min_hz": 30000,
+    "carrier_max_hz": 60000,
+    "max_frame_us": 120000,
+    "max_mark_us": 12000,
+    "max_mark_total_us": 45000,
+    "max_space_us": 17999,
+    "minimum_gap_ms": 500,
+    "fixed_carrier_duty": "1/3",
+    "success_body_bytes": 0
+  },
+  "battery": {
+    "success_body": "<HHBBBB",
+    "fields": ["raw_adc3", "filtered_mv", "estimate_percent", "stable_power", "raw_power", "validity"],
+    "unknown_estimate": 255
+  }
+}

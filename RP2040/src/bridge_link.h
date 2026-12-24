@@ -22,6 +22,10 @@ typedef struct {
     uint32_t detail_polled;
     bool ext_checked,ext_v1,bond_busy,bond_valid;
     bool modem,modem_attempted,modem_tcp_hint,modem_lan_wanted;
+    bool hid_session; /* only a correlated local HID advertise ACK sets this */
+    uint32_t hid_serial,hid_cancel_token,mqtt_cancel_token;
+    uint8_t hid_battery,hid_battery_last;
+    bool hid_battery_valid,hid_battery_sent;
     uint32_t modem_events;
     uint8_t bond_count,bond_error,ext_major,ext_minor;
     uint32_t ext_features;
@@ -69,6 +73,9 @@ static inline bool prb_request_raw(prb_link_t *l,uint8_t op,const uint8_t *data,
     if(op==PRB_DETAIL)l->detail_polled=now;
     if(op==PRB_BLE_SCAN){l->peer_loaded=0;l->detail.peer_count=0;l->detail.security=0;}
     if(op==PRB_BLE_PAIR||op==PRB_BLE_PAIR_ADV||(op==PRB_EXT&&n&&data[0]==PRX_BLE_RECONNECT)){l->detail.security=0;l->detail.auth=0;}
+    if(op==PRB_HELLO||op==PRB_BLE_OFF||op==PRB_BLE_SCAN||op==PRB_BLE_ADV||op==PRB_BLE_PAIR_ADV||op==PRB_BLE_CONNECT||op==PRB_BLE_PAIR||
+       (op==PRB_EXT&&n&&(data[0]==PRX_BLE_RECONNECT||data[0]==PRX_MODEM_BLE_TARGET||data[0]==PRX_BLE_ADV_START||data[0]==PRX_BLE_DISCONNECT||data[0]==PRX_HID_ENABLE||data[0]==PRX_HID_TX_START)))
+        l->hid_session=false;
     l->bulk_pending=false;l->op=op;l->tx_n=(uint16_t)len;l->tx_pos=0;l->pending=true;l->timed_out=false;
     l->requested=now;l->polled=now;l->wake_phase=0;
     if(op==PRB_HELLO){
@@ -215,7 +222,7 @@ static inline bool prb_receive(prb_link_t *l,uint8_t b,uint32_t now){
     /* Power-off tears down the ESP's negotiated attachment. A fresh
        activation can attach again on the same physical UART. */
     if(s.power!=PRB_ACTIVE&&s.result==PRB_OK){
-        l->modem=false;l->modem_attempted=false;l->modem_tcp_hint=false;l->modem_lan_wanted=false;
+        l->modem=false;l->modem_attempted=false;l->modem_tcp_hint=false;l->modem_lan_wanted=false;l->hid_session=false;
     }
     if(l->sleeping)l->sleep_ack=now;
     return !tcp||radio_changed;
@@ -223,7 +230,7 @@ static inline bool prb_receive(prb_link_t *l,uint8_t b,uint32_t now){
 static inline bool prb_expire(prb_link_t *l,uint32_t now){
     if(!l->pending||(uint32_t)(now-l->requested)<6000u)return false;
     memset(l->tx,0,sizeof l->tx);l->pending=false;l->online=false;l->timed_out=true;l->tx_n=l->tx_pos=l->wake_phase=0;
-    l->queued_op=0;l->local_notice=2;l->tcp_reply_ready=false;l->bulk_pending=false;++l->link_timeouts;
+    l->queued_op=0;l->local_notice=2;l->hid_session=false;l->tcp_reply_ready=false;l->bulk_pending=false;++l->link_timeouts;
     return true;
 }
 /* A bounded one-command local queue. No replay of uncertain writes. */

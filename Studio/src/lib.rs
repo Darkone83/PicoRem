@@ -1,5 +1,6 @@
 pub mod appearance;
 pub mod backup;
+pub mod ble_hid;
 pub mod catalog;
 pub mod catalog_db;
 pub mod command_manager;
@@ -14,6 +15,8 @@ pub mod jp1;
 pub mod layout;
 pub mod learned;
 pub mod maintenance;
+pub mod mqtt;
+pub mod mqtt_bridge;
 pub mod native_backup;
 pub mod profile_review;
 pub mod protocol;

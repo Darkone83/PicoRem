@@ -448,6 +448,24 @@ pub fn compare(proposed: &[u8], installed: Option<&[u8]>) -> Result<Review> {
         details: crate::profile_review::compare(proposed, installed)?,
     })
 }
+/// Check the advertised HID extension independently of the working transport.
+pub fn check_hid_support(blob: &[u8], caps: u32) -> Result<()> {
+    let raw = base(blob)?;
+    if layout::base_info(&raw)?.routes.contains(&crate::ble_hid::ROUTE)
+        && caps & crate::ble_hid::CAP == 0
+    {
+        return Err("This profile requires BLE HID support (RP2040 r0.21.0 with Modem v1.5). No profile changes made.".into());
+    }
+    Ok(())
+}
+pub fn check_route_support(blob: &[u8], caps: u32) -> Result<()> {
+    check_hid_support(blob, caps)?;
+    let raw = base(blob)?;
+    if layout::base_info(&raw)?.routes.contains(&crate::mqtt::ROUTE) && caps & crate::mqtt::CAP == 0 {
+        return Err("This profile requires MQTT support (RP2040 r0.22.1 / Modem v1.7). No profile changes made.".into());
+    }
+    Ok(())
+}
 pub fn review(c: &mut Client, profiles: &[Vec<u8>]) -> Result<(Directory, Vec<Review>)> {
     let i = c.info()?;
     if i.caps & (MULTI | READ_PROFILE) != (MULTI | READ_PROFILE) {
@@ -456,6 +474,7 @@ pub fn review(c: &mut Client, profiles: &[Vec<u8>]) -> Result<(Directory, Vec<Re
     let d = c.directory()?;
     let mut result = Vec::new();
     for b in profiles {
+        check_route_support(b, i.caps)?;
         let m = image_meta(b)?;
         if m.identity == [0; 16] {
             return Err("Legacy PDP1 has no persistent identity; recover into Studio first".into());
@@ -595,6 +614,14 @@ fn profile_capabilities(base: &[u8], i: &layout::BaseInfo) -> Result<u32> {
                 }
             }
             3 => caps |= 262144,
+            crate::mqtt::ROUTE => {
+                if !crate::mqtt::valid(b) { return Err("Invalid MQTT publish route".into()); }
+                caps |= crate::mqtt::CAP;
+            }
+            crate::ble_hid::ROUTE => {
+                if !crate::ble_hid::valid(b) { return Err("Invalid bonded-host HID route".into()); }
+                caps |= crate::ble_hid::CAP;
+            }
             _ => return Err("Unsupported command route".into()),
         }
     }

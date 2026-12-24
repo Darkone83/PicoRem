@@ -4,6 +4,7 @@
  * GATT application payloads and service configuration are owned by RP2040.
  * All callbacks publish bounded, acknowledged events; never use UART in host task. */
 #include "bridge_v1.h"
+#include "ble_session_policy.h"
 #include "host/ble_store.h"
 #include "host/ble_att.h"
 #include "host/ble_uuid.h"
@@ -22,11 +23,22 @@ typedef struct {
 static ble_uuid_any_t prx_svc_uuid[PRX_GATT_SERVICES];
 static uint8_t prx_svc_n,prx_chr_n;
 static prx_chr_t prx_chars[PRX_GATT_CHARS];
-static struct ble_gatt_svc_def prx_defs[PRX_GATT_SERVICES+2];
+static struct ble_gatt_svc_def prx_defs[PRX_GATT_SERVICES+4];
 static struct ble_gatt_chr_def prx_chr_defs[PRX_GATT_SERVICES][PRX_GATT_CHARS+1];
-static bool prx_hid_enabled;
+static bool prx_hid_enabled,prx_hid_configured;
 static const ble_uuid16_t prx_hid_uuid=BLE_UUID16_INIT(0x1812);
 static uint16_t prx_hid_handles[3];static uint8_t prx_hid_sub[2],prx_hid_kbd[8],prx_hid_consumer[2],prx_hid_leds,prx_hid_suspend;
+/* Main task submits reports; GAP callbacks may invalidate the session. */
+static pr_hid_guard_t prx_hid_guard[2];
+static bool prx_hid_neutral[2];
+static uint32_t prx_hid_generation;
+/* Caller holds prx_ble_mux. Never retain a held report across unsubscribe
+ * or host suspend; send neutral before accepting more controls on resume. */
+static void prx_hid_mark_neutral(unsigned i){
+ if(prx_hid_guard[i].held||prx_hid_neutral[i])prx_hid_neutral[i]=true;
+ memset(i?prx_hid_consumer:prx_hid_kbd,0,pr_hid_report_size(i));
+ prx_hid_guard[i]=(pr_hid_guard_t){0};
+}
 static const uint8_t prx_hid_map[]={
  /* report 1: 8-byte keyboard + one-byte LED output; report 2: consumer usage */
  0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x05,0x07,0x19,0xe0,0x29,0xe7,
@@ -109,7 +121,9 @@ static void prx_ble_subscribe(struct ble_gap_event *ev){
  uint16_t h=ev->subscribe.attr_handle;uint8_t flags=(ev->subscribe.cur_notify?1u:0u)|(ev->subscribe.cur_indicate?2u:0u);
  portENTER_CRITICAL(&prx_ble_mux);
  for(unsigned i=0;i<prx_chr_n;i++)if(prx_chars[i].handle==h)prx_chars[i].subscribed=flags;
- for(unsigned i=0;i<2;i++)if(prx_hid_handles[i]==h)prx_hid_sub[i]=flags;
+ for(unsigned i=0;i<2;i++)if(prx_hid_handles[i]==h){
+  prx_hid_sub[i]=flags;if(!(flags&1u))prx_hid_mark_neutral(i);
+ }
  portEXIT_CRITICAL(&prx_ble_mux);
  uint8_t e[4]={PRX_E_SUBSCRIBE,flags};prb_put16(e+2,h);prx_emit(e,sizeof e);
 }
@@ -117,7 +131,8 @@ static void prx_ble_session_end(void){
  atomic_store(&prx_gatt_busy,false);
  portENTER_CRITICAL(&prx_ble_mux);
  for(unsigned i=0;i<prx_chr_n;i++)prx_chars[i].subscribed=0;
- memset(prx_hid_sub,0,sizeof prx_hid_sub);memset(prx_hid_kbd,0,sizeof prx_hid_kbd);memset(prx_hid_consumer,0,sizeof prx_hid_consumer);prx_hid_suspend=0;
+ memset(prx_hid_sub,0,sizeof prx_hid_sub);memset(prx_hid_kbd,0,sizeof prx_hid_kbd);memset(prx_hid_consumer,0,sizeof prx_hid_consumer);prx_hid_suspend=0;prx_hid_leds=0;
+ memset(prx_hid_guard,0,sizeof prx_hid_guard);memset(prx_hid_neutral,0,sizeof prx_hid_neutral);++prx_hid_generation;
  portEXIT_CRITICAL(&prx_ble_mux);
 }
 static int prx_generic_access(uint16_t conn,uint16_t handle,struct ble_gatt_access_ctxt *ctxt,void *arg){
@@ -149,15 +164,18 @@ static int prx_generic_access(uint16_t conn,uint16_t handle,struct ble_gatt_acce
 enum {HID_INFO=1,HID_MAP=2,HID_CONTROL=3,HID_KBD=4,HID_CONSUMER=5,HID_OUTPUT=6,HID_REF_KBD=7,HID_REF_CONSUMER=8,HID_REF_OUTPUT=9};
 static int prx_hid_access(uint16_t conn,uint16_t handle,struct ble_gatt_access_ctxt *ctxt,void *arg){
  (void)conn;unsigned kind=(unsigned)(uintptr_t)arg;
- const uint8_t info[]={0x11,0x01,0,0x02};uint8_t buf[8]={0};const uint8_t *p=buf;uint16_t n=0;
+ const uint8_t info[]={0x11,0x01,0,0x00};uint8_t buf[8]={0};const uint8_t *p=buf;uint16_t n=0;
  if(ctxt->op==BLE_GATT_ACCESS_OP_WRITE_CHR){
   if((kind!=HID_CONTROL&&kind!=HID_OUTPUT)||OS_MBUF_PKTLEN(ctxt->om)!=1)return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
   if(os_mbuf_copydata(ctxt->om,0,1,buf))return BLE_ATT_ERR_UNLIKELY;
   if(kind==HID_CONTROL&&buf[0]>1)return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
   uint8_t e[9]={PRX_E_SERVER_WRITE,(uint8_t)(0xf0u+kind)};prb_put16(e+2,handle);prb_put16(e+4,1);e[8]=buf[0];
-  portENTER_CRITICAL(&prx_ble_mux);bool ok=prx_event_push(&prx_ble_events,e,sizeof e);
-  if(ok){if(kind==HID_CONTROL)prx_hid_suspend=(uint8_t)!buf[0];else prx_hid_leds=buf[0];}portEXIT_CRITICAL(&prx_ble_mux);
-  return ok?0:BLE_ATT_ERR_INSUFFICIENT_RES;
+  /* HID control and LED state are handled locally. A full diagnostic
+   * event queue must not reject host suspend/resume or keyboard LEDs. */
+  portENTER_CRITICAL(&prx_ble_mux);(void)prx_event_push(&prx_ble_events,e,sizeof e);
+  if(kind==HID_CONTROL){prx_hid_suspend=(uint8_t)!buf[0];if(prx_hid_suspend){prx_hid_mark_neutral(0);prx_hid_mark_neutral(1);}}
+  else prx_hid_leds=buf[0];
+  portEXIT_CRITICAL(&prx_ble_mux);return 0;
  }
  if(ctxt->op!=BLE_GATT_ACCESS_OP_READ_CHR&&ctxt->op!=BLE_GATT_ACCESS_OP_READ_DSC)return BLE_ATT_ERR_UNLIKELY;
  portENTER_CRITICAL(&prx_ble_mux);
@@ -188,8 +206,37 @@ static const struct ble_gatt_chr_def prx_hid_defs[]={
  {PRX_HID_CHR(0x2a4d,BLE_GATT_CHR_F_READ|BLE_GATT_CHR_F_WRITE|BLE_GATT_CHR_F_WRITE_NO_RSP|BLE_GATT_CHR_F_READ_ENC|BLE_GATT_CHR_F_WRITE_ENC,HID_OUTPUT),.val_handle=&prx_hid_handles[2],.descriptors=prx_output_dsc},
  {0}
 };
+/* Optional supporting services are appended AFTER the existing HID
+ * definition to preserve its report map and attribute ordering. No
+ * fabricated VID/PID or battery value. Battery is supplied by RP2040. */
+static atomic_uchar prx_hid_battery=255;
+static uint16_t prx_battery_handle;
+static void prx_hid_battery_set(uint8_t level){atomic_store(&prx_hid_battery,level);}
+static int prx_hid_support_read(uint16_t conn,uint16_t handle,struct ble_gatt_access_ctxt *ctxt,void*arg){
+ (void)conn;(void)handle;
+ if(ctxt->op!=BLE_GATT_ACCESS_OP_READ_CHR)return BLE_ATT_ERR_UNLIKELY;
+ unsigned field=(unsigned)(uintptr_t)arg;
+ if(field==0){
+  uint8_t level=atomic_load(&prx_hid_battery);
+  if(level>100)return BLE_ATT_ERR_UNLIKELY;
+  return os_mbuf_append(ctxt->om,&level,1)?BLE_ATT_ERR_INSUFFICIENT_RES:0;
+ }
+ const char*value=field==1?"PicoRem":field==2?"PicoRem RP2040":"Modem 1.6";
+ return os_mbuf_append(ctxt->om,value,strlen(value))?BLE_ATT_ERR_INSUFFICIENT_RES:0;
+}
+static const ble_uuid16_t prx_bas_uuid=BLE_UUID16_INIT(0x180f),prx_dis_uuid=BLE_UUID16_INIT(0x180a);
+static const struct ble_gatt_chr_def prx_bas_defs[]={
+ {.uuid=BLE_UUID16_DECLARE(0x2a19),.flags=BLE_GATT_CHR_F_READ|BLE_GATT_CHR_F_NOTIFY,.access_cb=prx_hid_support_read,.val_handle=&prx_battery_handle},
+ {0}
+};
+static const struct ble_gatt_chr_def prx_dis_defs[]={
+ {.uuid=BLE_UUID16_DECLARE(0x2a29),.flags=BLE_GATT_CHR_F_READ,.access_cb=prx_hid_support_read,.arg=(void *)(uintptr_t)1},
+ {.uuid=BLE_UUID16_DECLARE(0x2a24),.flags=BLE_GATT_CHR_F_READ,.access_cb=prx_hid_support_read,.arg=(void *)(uintptr_t)2},
+ {.uuid=BLE_UUID16_DECLARE(0x2a26),.flags=BLE_GATT_CHR_F_READ,.access_cb=prx_hid_support_read,.arg=(void *)(uintptr_t)3},
+ {0}
+};
 static int prx_ble_register(void){
- memset(prx_defs,0,sizeof prx_defs);memset(prx_chr_defs,0,sizeof prx_chr_defs);memset(prx_hid_handles,0,sizeof prx_hid_handles);
+ memset(prx_defs,0,sizeof prx_defs);memset(prx_chr_defs,0,sizeof prx_chr_defs);memset(prx_hid_handles,0,sizeof prx_hid_handles);prx_battery_handle=0;
  unsigned ns=0;
  for(unsigned i=0;i<prx_svc_n;i++){
   unsigned count=0;
@@ -209,7 +256,11 @@ static int prx_ble_register(void){
   }
   if(count)prx_defs[ns++]=(struct ble_gatt_svc_def){.type=BLE_GATT_SVC_TYPE_PRIMARY,.uuid=&prx_svc_uuid[i].u,.characteristics=prx_chr_defs[i]};
  }
- if(prx_hid_enabled)prx_defs[ns++]=(struct ble_gatt_svc_def){.type=BLE_GATT_SVC_TYPE_PRIMARY,.uuid=&prx_hid_uuid.u,.characteristics=prx_hid_defs};
+ if(prx_hid_enabled){
+  prx_defs[ns++]=(struct ble_gatt_svc_def){.type=BLE_GATT_SVC_TYPE_PRIMARY,.uuid=&prx_hid_uuid.u,.characteristics=prx_hid_defs};
+  prx_defs[ns++]=(struct ble_gatt_svc_def){.type=BLE_GATT_SVC_TYPE_PRIMARY,.uuid=&prx_bas_uuid.u,.characteristics=prx_bas_defs};
+  prx_defs[ns++]=(struct ble_gatt_svc_def){.type=BLE_GATT_SVC_TYPE_PRIMARY,.uuid=&prx_dis_uuid.u,.characteristics=prx_dis_defs};
+ }
  if(!ns)return 0;
  int rc=ble_gatts_count_cfg(prx_defs);return rc?rc:ble_gatts_add_svcs(prx_defs);
 }
@@ -219,5 +270,50 @@ static bool prx_ble_encrypted(uint16_t h){
 static int prx_send_notify(uint16_t conn,uint16_t handle,const uint8_t *p,uint8_t len,bool indicate){
  struct os_mbuf *om=ble_hs_mbuf_from_flat(p,len);if(!om)return BLE_HS_ENOMEM;
  return indicate?ble_gatts_indicate_custom(conn,handle,om):ble_gatts_notify_custom(conn,handle,om);
+}
+/* HID is a server/peripheral data path, not a raw GATT write to a peer.
+ * The session role is checked in main.c; encryption is required. */
+static bool prx_hid_ready(uint16_t h,unsigned i){
+ if(i>1||!prx_hid_enabled||!prx_hid_handles[i]||!prx_ble_encrypted(h))return false;
+ portENTER_CRITICAL(&prx_ble_mux);bool ok=(prx_hid_sub[i]&1u)&&!prx_hid_suspend;portEXIT_CRITICAL(&prx_ble_mux);return ok;
+}
+static bool prx_hid_needs_neutral(unsigned i){
+ portENTER_CRITICAL(&prx_ble_mux);bool pending=prx_hid_neutral[i];portEXIT_CRITICAL(&prx_ble_mux);return pending;
+}
+static int prx_hid_submit(uint16_t h,unsigned i,const uint8_t *data,unsigned n,uint32_t now){
+ if(!pr_hid_report_valid(i,data,n)||!prx_hid_ready(h,i))return BLE_HS_EINVAL;
+ portENTER_CRITICAL(&prx_ble_mux);uint32_t generation=prx_hid_generation;portEXIT_CRITICAL(&prx_ble_mux);
+ int rc=prx_send_notify(h,prx_hid_handles[i],data,(uint8_t)n,false);if(rc)return rc;
+ portENTER_CRITICAL(&prx_ble_mux);
+ bool current=generation==prx_hid_generation;
+ if(current){
+  if((prx_hid_sub[i]&1u)&&!prx_hid_suspend){
+   memcpy(i?prx_hid_consumer:prx_hid_kbd,data,n);pr_hid_report_note(&prx_hid_guard[i],data,n,now);prx_hid_neutral[i]=false;
+  }else if(pr_hid_nonzero(data,n)){prx_hid_neutral[i]=true;prx_hid_guard[i]=(pr_hid_guard_t){0};}
+ }
+ portEXIT_CRITICAL(&prx_ble_mux);return current?0:BLE_HS_ENOTCONN;
+}
+/* Returns false if the bounded neutral-release attempt failed repeatedly.
+ * The main task then disconnects; never replay a nonzero report. */
+static bool prx_hid_tick(uint16_t h,uint32_t now){
+ for(unsigned i=0;i<2;i++){
+  portENTER_CRITICAL(&prx_ble_mux);
+  const uint32_t generation=prx_hid_generation;
+  bool due=pr_hid_release_due(&prx_hid_guard[i],now)||(prx_hid_neutral[i]&&(!prx_hid_guard[i].attempts||pr_ble_due(now,prx_hid_guard[i].due)));
+  portEXIT_CRITICAL(&prx_ble_mux);
+  if(!due||!prx_hid_ready(h,i))continue;
+  const uint8_t zero[8]={0};int rc=prx_hid_submit(h,i,zero,pr_hid_report_size(i),now);if(!rc)continue;
+  portENTER_CRITICAL(&prx_ble_mux);bool keep=true;
+  if(generation==prx_hid_generation&&((prx_hid_sub[i]&1u)&&!prx_hid_suspend))keep=pr_hid_release_retry(&prx_hid_guard[i],now);
+  portEXIT_CRITICAL(&prx_ble_mux);if(!keep)return false;
+ }
+ return true;
+}
+static void prx_hid_release_all(uint16_t h,uint32_t now){
+ const uint8_t zero[8]={0};
+ for(unsigned i=0;i<2;i++){
+  portENTER_CRITICAL(&prx_ble_mux);bool held=prx_hid_guard[i].held||prx_hid_neutral[i];portEXIT_CRITICAL(&prx_ble_mux);
+  if(held&&prx_hid_ready(h,i))(void)prx_hid_submit(h,i,zero,pr_hid_report_size(i),now);
+ }
 }
 #endif

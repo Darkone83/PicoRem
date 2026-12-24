@@ -3,12 +3,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
-#define PR_OSK_CAP 32u
+#define PR_OSK_NAME_MAX 31u
+#define PR_OSK_CAP 161u
 typedef struct { char text[PR_OSK_CAP]; uint8_t cursor,limit,mode; bool shift; } pr_osk_t;
-enum {PR_OSK_ALPHA,PR_OSK_SYMBOLS};
+enum {PR_OSK_ALPHA,PR_OSK_SYMBOLS,PR_OSK_MORE};
 static inline void pr_osk_begin(pr_osk_t *k,const char *initial,unsigned limit){
     memset(k,0,sizeof *k);k->limit=(uint8_t)(limit<PR_OSK_CAP?limit:PR_OSK_CAP-1u);
-    while(initial&&initial[k->cursor]&&k->cursor<k->limit){
+    while(initial&&k->cursor<k->limit&&initial[k->cursor]){
         unsigned char c=(unsigned char)initial[k->cursor];
         k->text[k->cursor++]=(c>=32&&c<=126)?(char)c:'?';
     }
@@ -48,8 +49,9 @@ static inline bool pr_osk_match(const char *text,const char *query){
 static inline char pr_osk_char(const pr_osk_t *k,unsigned row,unsigned col){
     static const char *const alpha[]={"qwertyuiop","asdfghjkl","zxcvbnm"};
     static const char *const symbols[]={"1234567890","-_.:/@&+?","()!#%='"}; 
+    static const char *const more[]={"~`$^*[]{}|","\\\"<>;,._-","!@#%&+="};
     if(row>=3)return 0;
-    const char *r=k->mode==PR_OSK_SYMBOLS?symbols[row]:alpha[row];
+    const char *r=k->mode==PR_OSK_MORE?more[row]:k->mode==PR_OSK_SYMBOLS?symbols[row]:alpha[row];
     if(col>=strlen(r))return 0;
     char c=r[col];return k->mode==PR_OSK_ALPHA&&k->shift?(char)(c-('a'-'A')):c;
 }

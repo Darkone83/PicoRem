@@ -636,3 +636,42 @@ pub fn import(path: &Path) -> Result<Icon> {
         &path.file_stem().unwrap_or_default().to_string_lossy(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rasterizes_transparent_icon_and_little_endian_rgb565() {
+        let icon=decode(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" fill="#f00"/></svg>"##,"red").unwrap();
+        assert_eq!((icon.w, icon.h), (48, 48));
+        let i = 2 * (24 * 48 + 24);
+        assert_eq!(&icon.data[i..i + 2], &0xf800u16.to_le_bytes());
+        let mask = 2 * 48 * 48;
+        assert_eq!(icon.data[mask], 0);
+        assert_ne!(icon.data[mask + 24 * 6 + 3], 0);
+        let p = crate::layout::Project {
+            icons: vec![icon],
+            ..Default::default()
+        };
+        p.validate_layout().unwrap();
+    }
+    #[test]
+    fn common_line_art_and_arc_icons() {
+        let x=decode(br#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16 M12 4v16 M4 4a8 8 0 0 1 16 0"/><circle cx="12" cy="12" r="4"/></svg>"#,"line").unwrap();
+        assert_eq!(x.w, 48);
+        assert!(x.data.iter().any(|b| *b == 255));
+    }
+    #[test]
+    fn rejects_scripts_external_refs_and_unsupported_svg_features() {
+        for s in [
+            r#"<svg viewBox="0 0 24 24"><script>alert(1)</script></svg>"#,
+            r#"<svg viewBox="0 0 24 24"><image href="https://example.org/x"/></svg>"#,
+            r#"<svg viewBox="0 0 24 24"><g transform="rotate(45)"><rect width="12" height="12"/></g></svg>"#,
+            r#"<svg viewBox="0 0 24 24"><path d="M1 2 L3"/></svg>"#,
+            r#"<svg viewBox="0 0 0 24"><rect width="12" height="12"/></svg>"#,
+            r#"<!DOCTYPE svg [<!ENTITY ext SYSTEM "file:///etc/passwd">]><svg viewBox="0 0 24 24">&ext;</svg>"#,
+        ] {
+            assert!(decode(s.as_bytes(), "bad").is_err(), "{s}");
+        }
+    }
+}

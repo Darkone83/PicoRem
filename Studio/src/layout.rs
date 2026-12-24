@@ -159,8 +159,14 @@ pub fn base_info(b: &[u8]) -> Result<BaseInfo> {
         }
         let n = u16le(b, p + 24) as usize;
         let r = u16le(b, p + 26);
-        if p + 28 + n > b.len() || n == 0 || r > 3 || (!v3 && r != 0) {
+        if p + 28 + n > b.len() || n == 0 || r > 5 || (!v3 && r != 0) {
             return err("Invalid command record");
+        }
+        if r == crate::mqtt::ROUTE && !crate::mqtt::valid(&b[p + 28..p + 28 + n]) {
+            return err("Invalid MQTT publish command");
+        }
+        if r == crate::ble_hid::ROUTE && !crate::ble_hid::valid(&b[p + 28..p + 28 + n]) {
+            return err("Invalid bonded-host HID command");
         }
         if r == 3
             && (n % 3 != 0
@@ -244,7 +250,9 @@ pub fn make_base(name: &str, records: &[(String, u16, Vec<u8>)]) -> Result<Vec<u
     b.push(0);
     let mut seen = std::collections::HashSet::new();
     for (name, kind, payload) in records {
-        if payload.is_empty() || payload.len() > 4096 || *kind > 2 {
+        if payload.is_empty() || payload.len() > 4096 || !matches!(*kind, 0 | 1 | 2 | 4 | 5)
+            || (*kind == crate::mqtt::ROUTE && !crate::mqtt::valid(payload))
+            || (*kind == crate::ble_hid::ROUTE && !crate::ble_hid::valid(payload)) {
             return err("Unsupported command record");
         }
         let mut label: String = name

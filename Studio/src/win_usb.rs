@@ -435,3 +435,60 @@ impl Drop for WinUsb {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pyserial_com_names() {
+        assert_eq!(port_path("com4").unwrap(), "COM4");
+        assert_eq!(port_path("COM8").unwrap(), "COM8");
+        assert_eq!(port_path("COM9").unwrap(), r"\\.\COM9");
+        assert_eq!(port_path(r"\\.\COM42").unwrap(), r"\\.\COM42");
+        assert!(port_path("C:\\test").is_err());
+    }
+    #[test]
+    fn dcb_wire_bytes_for_reported_initial_state() {
+        let dcb = DCB {
+            DCBlength: 28,
+            BaudRate: 115200,
+            _bitfield: 1,
+            ByteSize: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            dcb_bytes(&dcb),
+            "1c00000000c201000100000000000000000008000000000000000000"
+        );
+        let desired = configure(dcb);
+        assert_eq!(desired._bitfield, 0x1011);
+        assert_eq!(
+            dcb_bytes(&desired),
+            "1c00000000c201001110000000000000000008000011130000000000"
+        );
+    }
+    #[test]
+    fn pyserial_line_state_and_timeouts() {
+        let dcb = configure(DCB {
+            DCBlength: std::mem::size_of::<DCB>() as u32,
+            _bitfield: 0x7fff,
+            ..Default::default()
+        });
+        assert_eq!(dcb.DCBlength, 28);
+        assert_eq!(dcb.BaudRate, 115200);
+        assert_eq!((dcb.ByteSize, dcb.Parity, dcb.StopBits), (8, 0, 0));
+        assert_eq!(dcb._bitfield, 1 | (1 << 4) | (1 << 12) | (3 << 6));
+        assert_eq!((dcb.XonChar, dcb.XoffChar), (17, 19));
+        let t = timeouts();
+        assert_eq!(
+            (
+                t.ReadIntervalTimeout,
+                t.ReadTotalTimeoutMultiplier,
+                t.ReadTotalTimeoutConstant,
+                t.WriteTotalTimeoutMultiplier,
+                t.WriteTotalTimeoutConstant
+            ),
+            (0, 0, 50, 0, 2000)
+        );
+    }
+}

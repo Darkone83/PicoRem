@@ -218,7 +218,9 @@ pub fn append_command(p: &mut Project, name: &str, route: u16, payload: &[u8]) -
             return Ok(n as u8);
         }
     }
-    if i.names.len() >= 128 || payload.is_empty() || payload.len() > 4096 || route > 3 {
+    if i.names.len() >= 128 || payload.is_empty() || payload.len() > 4096 || route > 5
+        || (route == crate::mqtt::ROUTE && !crate::mqtt::valid(payload))
+        || (route == crate::ble_hid::ROUTE && !crate::ble_hid::valid(payload)) {
         return Err("Command capacity or record invalid".into());
     }
     let mut b = p.base.clone();

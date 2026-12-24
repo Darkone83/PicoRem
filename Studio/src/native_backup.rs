@@ -335,3 +335,50 @@ fn commit_inner(dir: &Path, next: &Bundle, fail_after: Option<usize>) -> Result<
     })();
     match result{Ok(p)=>Ok(p),Err(e)=>match rollback_pending(dir){Ok(_)=>Err(format!("{e}; prior workspace restored")),Err(r)=>Err(format!("{e}; rollback could not finish: {r}. Journal retained; restart Studio before editing."))}}
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn empty() -> Bundle {
+        Bundle {
+            workspace: Workspace::default(),
+            models: vec![],
+            staging: Queue::default(),
+        }
+    }
+    #[test]
+    fn failed_commit_rolls_back_every_domain() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let previous = empty();
+        commit(dir, &previous).unwrap();
+        let before: Vec<_> = FILES
+            .iter()
+            .map(|(name, _)| std::fs::read(dir.join(name)).unwrap())
+            .collect();
+        let mut next = empty();
+        next.workspace.dark = false;
+        assert!(commit_inner(dir, &next, Some(1)).is_err());
+        for ((name, _), expected) in FILES.iter().zip(before) {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), expected);
+        }
+        assert!(!dir.join(PENDING).exists());
+    }
+    #[test]
+    fn restart_recovers_interrupted_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let p = dir.join(PENDING);
+        std::fs::create_dir(&p).unwrap();
+        write_atomic(&p.join("READY"), b"ready").unwrap();
+        write_atomic(&p.join("studio-workspace.json"), b"original").unwrap();
+        write_atomic(&dir.join("studio-workspace.json"), b"changed").unwrap();
+        write_atomic(&dir.join("catalog.json"), b"newly created").unwrap();
+        assert!(rollback_pending(dir).unwrap().is_some());
+        assert_eq!(
+            std::fs::read(dir.join("studio-workspace.json")).unwrap(),
+            b"original"
+        );
+        assert!(!dir.join("catalog.json").exists());
+        assert!(rollback_pending(dir).unwrap().is_none());
+    }
+}

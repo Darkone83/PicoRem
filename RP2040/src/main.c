@@ -4,12 +4,7 @@
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #include "hardware/structs/adc.h"
-#include "hardware/structs/io_bank0.h"
-#include "hardware/structs/pads_bank0.h"
-#include "hardware/structs/sio.h"
 #include "hardware/structs/usb.h"
-#include "hardware/regs/io_bank0.h"
-#include "hardware/regs/pads_bank0.h"
 #include "hardware/regs/adc.h"
 #include "hardware/resets.h"
 #include "flash_layout.h"
@@ -18,7 +13,6 @@
 #include "diag_ui.h"
 #include "ir_hw.h"
 #include "ir_blaster.h"
-#include "ir_rx_irq.h"
 #include "prm_usb.h"
 #include "profile_storage.h"
 #include "pdp4_layout.h"
@@ -30,13 +24,19 @@
 #include "update_flash.h"
 #include "bridge_bonds.h"
 #include "command_route.h"
+#include "hid_profile.h"
 #include "activity_engine.h"
 #include "control_macro.h"
 static pr_macro_t control_macro;
 static pr_route_t radio_route;
+static uint32_t mqtt_cancel_pending;
 static pr_wifi_session_t wifi_session,wifi_candidate;
 static uint32_t radio_lease;
-static bool radio_lease_valid;
+static bool radio_lease_valid,radio_lease_hid;
+static bool hid_prepare_pending;
+static uint8_t hid_prepare_peer[7];
+static uint32_t hid_prepare_until,hid_prepare_token,hid_cancel_pending;
+static bool hid_prepare_lease;
 static pr_activity_t activity={.active=PDP_NO_KEY,.source=PDP_NO_KEY,.target=PDP_NO_KEY};
 #if defined(PICO_RP2040) && PICO_RP2040
 #include "pico/multicore.h"
@@ -102,12 +102,13 @@ static diag_state_t state={
     .transform={.swap_xy=false,.mirror_x=true,.mirror_y=true},
     .battery={.confirmed=true},.activity_active_slot=PDP_NO_KEY
 };
+static ui_page_t blaster_return=UI_SYSTEM;
 static bool status_dirty=true, contact_blocked, brightness_drag, storage_dragging;
 static uint16_t storage_drag_y;
 static uint32_t storage_drag_at;
 static bool dormant_touch_guard;
 static uint32_t dormant_touch_at;
-static uint32_t last_contact, last_log;
+static uint32_t last_contact;
 static pr_touch_gesture_t control_gesture;
 static pdp4_input_t layout_contact;
 static uint32_t gesture_crc,gesture_generation,gesture_epoch,gesture_directory;
@@ -117,17 +118,12 @@ static uint32_t ui_epoch;
 static unsigned consecutive_io_errors;
 static battery_filter_t power_filter;
 static ir_hw_state_t ir_hardware;
-static uint32_t ui_loop_max_us,ui_loop_over_25ms;
-static uint32_t rx_last_draw;
-static void rx_stop(void);
-static void rx_start(void);
-static void rx_update(uint32_t now);
 
 #include "network_worker.h"
 
 static void probe_flash(void) {
     uint8_t tx[4]={0x9F,0,0,0}, rx[4]={0};
-    // Boot flash probe runs before RX IRQ capture starts; prevent flash-resident IRQ execution.
+    // Prevent flash-resident IRQ execution during the flash probe.
     uint32_t irq=save_and_disable_interrupts();
     flash_do_cmd(tx,rx,sizeof tx);
     restore_interrupts(irq);
@@ -135,53 +131,14 @@ static void probe_flash(void) {
     physical_bytes=pr_jedec_capacity(jedec[0],jedec[1],jedec[2]);
 }
 static void report(void) {
-    printf("\nPicoRem RC2 r0.20.2 / dual-core TCP bridge / Studio LAN / diagnostics / SDK 2.3.1 standard Pico\n");
-    printf("Modem shutdown retries=%lu unconfirmed=%lu\n",(unsigned long)prb_shutdown_retries,(unsigned long)prb_shutdown_unconfirmed);
-    printf("JEDEC: %02X %02X %02X; capacity: %" PRIu32 " bytes\n",(unsigned)jedec[0],(unsigned)jedec[1],(unsigned)jedec[2],physical_bytes);
-    printf("Expected W25Q128 (16 MiB): %s\n",jedec[0]==0xEF && jedec[1]==0x40 && physical_bytes==PR_FLASH_BYTES?"MATCH":"CHECK DEVICE");
-    for (unsigned i=0;i<PR_PARTITION_COUNT;i++) {
-        const struct pr_partition *p=&pr_partitions[i];
-        printf("%-7s 0x%06" PRIX32 "..0x%06" PRIX32 " %s\n",p->name,p->offset,p->offset+p->size-1,pr_partition_range(i,0,p->size,physical_bytes)?"fits":"not accessible");
-    }
-    printf("CST3530 probe 0x58: %s; IRQ edges=%" PRIu32 "; errors=%" PRIu32 "\n",
-           state.touch_ready?"OK":"NO RESPONSE",touch_irq_count(),state.errors);
-    touch_bus_report();
-    printf("Display SPI=%u Hz (%s); touch I2C=%u Hz\n",display_bus_hz(),display_safe_bus()?"compatibility":"fast",touch_bus_hz());
-    printf("Mapping swap=%u mirror_x=%u mirror_y=%u\n",
-           (unsigned)state.transform.swap_xy,(unsigned)state.transform.mirror_x,
-           (unsigned)state.transform.mirror_y);
-    printf("KEY raw=%04X held=%04X tested=%04X released=%04X passed=%u/15\n",
-           (unsigned)state.keys.raw,(unsigned)state.keys.stable,
-           (unsigned)state.keys.tested,(unsigned)state.keys.released,key_passed(&state.keys));
-    printf("POWER VBUS_N=%u CHRG_N=%u STDBY_N=%u; ADC %s raw=%u filtered=%u mV; cell %s; %s\n",
-           (unsigned)!(state.battery.raw_pins&PR_POWER_USB),
-           (unsigned)!(state.battery.raw_pins&PR_POWER_CHRG),
-           (unsigned)!(state.battery.raw_pins&PR_POWER_STDBY),
-           state.battery.adc_ok?"OK":"ERROR",(unsigned)state.battery.raw,
-           (unsigned)state.battery.mv,state.battery.confirmed?"confirmed":"unconfirmed",
-           battery_charge_text(&state.battery));
-    printf("CPU: %lu kHz / %lu kHz | scaling %s | power state %s | low entries %lu\n",(unsigned long)(state.cpu.current_hz/1000u),(unsigned long)(state.cpu.boot_hz/1000u),state.cpu.available?(state.prefs.cpu_fixed?"fixed":"auto"):"unavailable",pr_power_state_text(state.screen_stage),(unsigned long)state.cpu.low_entries);
-    printf("IR PIO completions %lu, legacy %lu, timeouts %lu; LCD DMA %lu transfers, %lu errors\n",(unsigned long)ir_hardware.async_frames,(unsigned long)ir_hardware.fallback_frames,(unsigned long)ir_hardware.timeouts,(unsigned long)display_dma_transfers(),(unsigned long)display_dma_errors());
-    printf("Application loop max %lu us / over 25 ms %lu\n",(unsigned long)ui_loop_max_us,(unsigned long)ui_loop_over_25ms);
-    printf("Dormant: %lu returns; last wake %s; status %u (%s)\n",(unsigned long)state.dormant.entries,pr_dormant_wake_text(state.dormant.last_wake),(unsigned)state.dormant.status,pr_dormant_status_text(state.dormant.status));
-    const prb_link_t *link=&state.wireless;
-    printf("LAN: baud=%lu TCP RTT last/avg/max=%lu/%lu/%lu ms; frame CRC=%lu format=%lu gap=%lu; timeouts=%lu\n",
-        (unsigned long)prb_current_baud(link),(unsigned long)link->tcp_last_ms,
-        (unsigned long)((link->tcp_avg_q8+128u)/256u),(unsigned long)link->tcp_max_ms,
-        (unsigned long)link->frame_crc_errors,(unsigned long)link->frame_format_errors,
-        (unsigned long)link->frame_gap_resets,(unsigned long)link->link_timeouts);
-    printf("HTTP: completed=%lu failed=%lu last=%lu ms request=%lu ms send=%lu ms bytes=%u outcome=%u; max service gap=%lu ms\n",
-        (unsigned long)web_service.completed,(unsigned long)web_service.failed,
-        (unsigned long)web_service.last_elapsed_ms,(unsigned long)web_service.last_request_ms,
-        (unsigned long)web_service.last_send_ms,web_service.last_bytes,web_service.end_reason,(unsigned long)lan_service_max_gap);
-    printf("USB SOF=%s effective=%s\n",state.battery.usb_sof_active?"active":"idle",battery_usb_present(&state.battery)?"present":"not confirmed");
-    if(battery_estimate_valid(&state.battery)) printf("Estimated battery: %u%%\n",(unsigned)state.battery.level);
-    printf("IR IRQ phase=%u rise=%lu fall=%lu events=%lu\n",(unsigned)state.rx_probe.phase,
-        (unsigned long)state.rx_probe.rise,(unsigned long)state.rx_probe.fall,(unsigned long)state.rx_probe.count);
-    if(profile_store.view.count)printf("Profile: %s, %u commands, %s\n",profile_store.view.name,(unsigned)profile_store.view.count,profile_store.persistent?"flash":"RAM");
-    printf("n=IR screen; l/q=arm or stop IRQ capture; *=dump events; e=replay last Studio code\n");
-    printf("i=info m=home g=menu j=diagnostics k=key test d=color bars u=touch test\n"
-           "v=power page f=toggle fitted cell c=clear touch r=reset key coverage p=splash t=touch retry a=I2C scan h/b=backlight x/y=mirror s=swap\n");
+    puts("PicoRem RC2 r0.22.1");
+    printf("Touch: %s | Flash: %s | Bridge: %s | Keys: %u/15\n",
+           state.touch_ready?"Ready":"Unavailable",state.flash_ok?"Ready":"Unavailable",
+           state.wireless.online?"Online":"Offline",key_passed(&state.keys));
+    printf("Battery: %u mV | USB: %s\n",(unsigned)state.battery.mv,
+           battery_usb_present(&state.battery)?"Present":"Not confirmed");
+    puts("i=info m=home g=menu j=diagnostics k=keys d=display u=touch");
+    puts("n=IR transmitter e=replay Studio r=reset keys v=power t=retry touch c=clear touch");
 }
 static uint32_t now_ms(void) {
     return to_ms_since_boot(get_absolute_time());
@@ -302,7 +259,7 @@ static bool power_hold(void){
     ui_page_t p=diag_ui_page();
     /* Only local interactive diagnostics/pairing hold the panel awake.
        Network, transfers, activities and OTA keep the MCU awake separately. */
-    return state.rx_probe.active||pr_blaster_running(&state.blaster)||
+    return pr_blaster_running(&state.blaster)||state.mqtt_busy||
         (p==UI_UPDATE&&(update_connecting||pr_update_active(&fw_update)||fw_install_pending))||
         (p==UI_BLUETOOTH&&state.wireless.enabled&&(bt_intent||bt_bonds.action||
             state.wireless.remote.ble==PRB_ADVERTISING||state.wireless.remote.ble==PRB_SCANNING||
@@ -318,7 +275,7 @@ static bool power_work_busy_ex(uint32_t now,bool poll){
         (usb_activity_seen&&(uint32_t)(now-last_usb_activity)<2000u)||
         studio_parser.used||studio_parser.deferred||studio_wireless||
         profile_upload.active||wall_upload.active||state.activity_running||
-        state.rx_probe.active||key_repeat.count||key_repeat.inflight||
+        key_repeat.count||key_repeat.inflight||
         state.down||(state.keys.raw&KEY_VALID_MASK)||(state.keys.stable&KEY_VALID_MASK)||power_hold();
 }
 static bool power_work_busy(uint32_t now){return power_work_busy_ex(now,true);}
@@ -387,7 +344,7 @@ static void brightness_set(unsigned level){
     power_policy_changed(true);
 }
 static bool power_commit_busy(void){
-    return ir_hardware.running||update_connecting||pr_update_active(&fw_update)||control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running||state.rx_probe.active||pr_blaster_running(&state.blaster);
+    return ir_hardware.running||update_connecting||pr_update_active(&fw_update)||control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running||pr_blaster_running(&state.blaster);
 }
 static void power_save_local(void){
     power_cpu_boost();settings_save_pending=false;
@@ -468,18 +425,35 @@ static void update_cancel_local(uint32_t now){
     network_ui_sync();
 }
 static void activity_sync(void);
+/* Called without taking the network lock; the main network section
+ * serializes CANCEL with UART traffic. Modem expires abandoned tokens even
+ * if the transport is already gone. A prepare-only token cannot send input. */
+static void radio_cancel_local(void){
+    if(radio_route.mqtt.begin_sent&&!radio_route.mqtt.terminal)mqtt_cancel_pending=radio_route.mqtt.token;
+    if(state.mqtt_busy){
+        state.mqtt=radio_route.mqtt.result;
+        state.mqtt.state=radio_route.mqtt.commit_sent?PR_MQ_UNCERTAIN:PR_MQ_CANCELED;
+        state.mqtt.reason=0;state.mqtt_busy=false;status_dirty=true;
+    }
+    if(radio_route.hid_token)hid_cancel_pending=radio_route.hid_token;
+    else if(hid_prepare_token)hid_cancel_pending=hid_prepare_token;
+    hid_prepare_token=0;hid_prepare_pending=false;
+    if(hid_prepare_lease){radio_lease_valid=false;hid_prepare_lease=false;}
+    pr_route_cancel(&radio_route);
+}
 static void route_reset(void){
     ir_hw_forget(&ir_hardware,PR_IR_OWNER_KEY);
     pdp4_input_cancel(&layout_contact);
     pr_macro_cancel(&control_macro);
-    pr_route_cancel(&radio_route);state.profile_radio_busy=false;
+    radio_cancel_local();state.profile_radio_busy=false;
     pr_key_repeat_cancel(&key_repeat);
     route_inhibit|=(uint16_t)((state.keys.raw|state.keys.stable)&KEY_VALID_MASK);
     state.profile_key_notice=0;
 }
 static void route_page_change(ui_page_t before,ui_page_t after){
     if(before!=after){
-        ++ui_epoch;if(before==UI_UPDATE)update_cancel_local(now_ms());
+        ++ui_epoch;if(before==UI_MQTT&&state.mqtt_busy)radio_cancel_local();
+        if(before==UI_UPDATE)update_cancel_local(now_ms());
         if(before==UI_IR_BLASTER){ir_hw_forget(&ir_hardware,PR_IR_OWNER_BLASTER);pr_blaster_stop(&state.blaster);last_input=now_ms();}
     }
     if(pr_ui_routes_keys(before)!=pr_ui_routes_keys(after)){
@@ -502,145 +476,13 @@ static void active_changed(void){
 static void show_page(ui_page_t page) {
     control_gesture.active=false;pdp4_input_cancel(&layout_contact);
     route_page_change(diag_ui_page(),page);
-    if(page!=UI_IR) rx_stop();
     if(state.down) contact_blocked=true;
     brightness_drag=false;
     power_wake(now_ms(),false);
     diag_ui_open(page,&state);
     status_dirty=false;
 }
-/* Single RX owner: one IRQ handler, two-bank event buffer, no PIO, legacy
- * polling, PWM counter, input override or decoder. The optional loopback
- * uses the same IRQ while sending short, explicitly requested optical marks. */
-static void rx_pin_status(rx_probe_view_t *d){
-    uint32_t status=io_bank0_hw->io[PR_IR_RX].status;
-    uint32_t ctrl=io_bank0_hw->io[PR_IR_RX].ctrl;
-    uint32_t pad=pads_bank0_hw->io[PR_IR_RX];
-    d->en=gpio_get(PR_IR_RX_EN);d->high=gpio_get(PR_IR_RX);
-    d->input_ok=!!(pad&PADS_BANK0_GPIO0_IE_BITS)&&
-        !(pad&(PADS_BANK0_GPIO0_PUE_BITS|PADS_BANK0_GPIO0_PDE_BITS))&&
-        !(status&IO_BANK0_GPIO0_STATUS_OETOPAD_BITS)&&
-        !(sio_hw->gpio_oe&(1u<<PR_IR_RX))&&
-        (ctrl&IO_BANK0_GPIO0_CTRL_FUNCSEL_BITS)==GPIO_FUNC_SIO&&
-        !(ctrl&(IO_BANK0_GPIO0_CTRL_INOVER_BITS|IO_BANK0_GPIO0_CTRL_OEOVER_BITS|IO_BANK0_GPIO0_CTRL_IRQOVER_BITS));
-}
-/* Copy the peak-bank summary while IRQs are excluded. Graph bins are
- * accumulated in the IRQ path, so no long scan or duplicate input owner. */
-static void rx_copy(rx_probe_view_t *d){
-    const volatile pr_rx_burst_t *b=pr_rx_peak(&pr_rx_log);
-    d->phase=pr_rx_log.phase;
-    d->rise=pr_rx_log.rise;d->fall=pr_rx_log.fall;d->count=pr_rx_log.count;
-    d->coalesced=pr_rx_log.coalesced;d->bursts=pr_rx_log.bursts;
-    d->startup_edges=pr_rx_log.startup_rise+pr_rx_log.startup_fall;
-    d->initial_high=pr_rx_log.initial_high;d->armed_high=pr_rx_log.armed_high;d->armed_known=pr_rx_log.armed_known;
-    d->peak_count=b->count;d->stored=b->stored;
-    d->low_min=b->low_min;d->low_max=b->low_max;d->high_min=b->high_min;d->high_max=b->high_max;
-    pr_rx_graph(&pr_rx_log,PR_RX_RECORD_US,d->graph);
-    pr_rx_graph(&pr_rx_log,1000u,d->detail);
-}
-static void rx_snapshot(void){
-    rx_probe_view_t *d=&state.rx_probe;
-    uint32_t irq=save_and_disable_interrupts();
-    rx_copy(d);
-    uint32_t elapsed=time_us_32()-pr_rx_log.started;
-    uint32_t limit=PR_RX_WAIT_US+PR_RX_SETTLE_US;
-    d->remaining_s=(uint16_t)(elapsed<limit?(limit-elapsed+999999u)/1000000u:0u);
-    rx_pin_status(d);
-    restore_interrupts(irq);
-}
-static void rx_stop(void){
-    if(!state.rx_probe.active)return;
-    if(pr_loop_running(&state.loop))state.loop.status=PR_LOOP_STOPPED;
-    rx_snapshot(); /* preserve the last powered digital input state */
-    pr_rx_hw_stop();
-    rx_probe_view_t *d=&state.rx_probe;
-    rx_copy(d);d->active=false;d->en=false;d->remaining_s=0;
-    printf("IR IRQ phase=%u total=%lu bursts=%lu peak=%lu stored=%lu merged=%lu low=%lu..%lu high=%lu..%lu us\n",
-        (unsigned)d->phase,(unsigned long)d->count,(unsigned long)d->bursts,(unsigned long)d->peak_count,
-        (unsigned long)d->stored,(unsigned long)d->coalesced,(unsigned long)d->low_min,(unsigned long)d->low_max,
-        (unsigned long)d->high_min,(unsigned long)d->high_max);
-    diag_ui_rx_probe(&state);
-}
-static bool rx_can_start(void){
-    return !ir_hardware.running&&!state.rx_probe.active&&diag_ui_page()==UI_IR&&state.touch_ready&&
-       !pr_update_active(&fw_update)&&!pr_blaster_running(&state.blaster)&&
-       !profile_upload.active&&!wall_upload.active&&!state.activity_running&&!radio_route.active&&!control_macro.active;
-}
-static void rx_begin_acquisition(void){
-    power_cpu_boost();
-    state.rx_probe=(rx_probe_view_t){.active=true,.phase=PR_RX_SETTLING,.remaining_s=60};
-    pr_rx_hw_start();
-    rx_last_draw=now_ms();rx_snapshot();diag_ui_rx_probe(&state);
-}
-static void rx_start(void){
-    if(!rx_can_start())return;
-    if(state.loop_view){state.loop_view=false;diag_ui_open(UI_IR,&state);}
-    rx_begin_acquisition();
-}
-static void rx_loop_start(unsigned pass){
-    if(!rx_can_start()||pass>1u)return;
-    state.loop_view=true;
-    pr_loop_begin(&state.loop,pass,now_ms());
-    rx_begin_acquisition();
-    /* Settle after actual RX enable and first display update. */
-    state.loop.due=now_ms()+PR_LOOP_SETTLE_MS;
-}
-static void rx_loop_step(uint32_t now){
-    pr_loopback_t *l=&state.loop;
-    if(!pr_loop_due(l,now))return;
-    uint32_t hz=pr_loop_hz(l->index),duration=pr_loop_mark_us(l->index);
-    rx_probe_view_t pin={0};
-    rx_pin_status(&pin);
-    if(!pin.en||!pin.input_ok){l->status=PR_LOOP_ERROR;rx_stop();return;}
-    /* Paired, approximately equal windows. No flash, LCD drawing, or
-     * normal remote transmission between the baseline and optical mark.
-     * GPIO IRQs stay enabled during both waits. */
-    pr_rx_window_begin();
-    busy_wait_us_32(duration+PR_LOOP_TAIL_US);
-    pr_loop_metrics_t ambient=pr_rx_window_end();
-    pr_rx_window_begin();
-    bool sent=ir_hw_loop_mark(hz,duration);
-    busy_wait_us_32(PR_LOOP_TAIL_US);
-    pr_loop_metrics_t mark=pr_rx_window_end();
-    if(!sent){l->status=PR_LOOP_ERROR;rx_stop();return;}
-    ir_hardware.tx_done=true;ir_hardware.last_tx=time_us_32();
-    ir_hardware.paced=false;ir_hardware.last_signature=0;
-    pr_loop_record(l,now_ms(),&ambient,&mark,pin.high,pin.input_ok);
-    if(!pr_loop_running(l)){rx_stop();return;}
-    rx_snapshot();diag_ui_rx_probe(&state);
-    /* Display work may take longer than the interval. Guarantee off-time
-     * rather than catching up by sending adjacent high-duty marks. */
-    l->due=now_ms()+PR_LOOP_GAP_MS;
-}
-static void rx_update(uint32_t now){
-    if(!state.rx_probe.active)return;
-    if(diag_ui_page()!=UI_IR||!state.touch_ready){rx_stop();return;}
-    uint32_t irq=save_and_disable_interrupts();
-    pr_rx_advance(&pr_rx_log,time_us_32(),gpio_get(PR_IR_RX));
-    bool done=!pr_rx_active(pr_rx_log.phase);
-    restore_interrupts(irq);
-    if(done){rx_stop();return;}
-    if(pr_loop_running(&state.loop)){rx_loop_step(now);return;}
-    if(now-rx_last_draw>=250u){rx_last_draw=now;rx_snapshot();diag_ui_rx_probe(&state);}
-}
-/* Best burst, exact service timestamps and flags, no decoding. Continuous
- * session totals and retained-record count are explicitly separate. */
-static void rx_dump(void){
-    if(state.rx_probe.active){puts("Stop capture before export.");return;}
-    if(state.rx_probe.phase==PR_RX_IDLE){puts("No capture yet.");return;}
-    const volatile pr_rx_burst_t *b=pr_rx_peak(&pr_rx_log);
-    printf("IRQ2 units=us phase=%u startup_rise=%lu startup_fall=%lu total=%lu coalesced=%lu bursts=%lu peak=%lu count=%lu initial=%u armed=%u armed_known=%u\n",
-        (unsigned)pr_rx_log.phase,(unsigned long)pr_rx_log.startup_rise,(unsigned long)pr_rx_log.startup_fall,
-        (unsigned long)pr_rx_log.count,(unsigned long)pr_rx_log.coalesced,(unsigned long)pr_rx_log.bursts,
-        (unsigned long)b->count,(unsigned long)b->stored,(unsigned)pr_rx_log.initial_high,(unsigned)pr_rx_log.armed_high,(unsigned)pr_rx_log.armed_known);
-    for(uint32_t i=0;i<b->stored;++i){
-        uint32_t w=b->event[i];
-        printf("%lu,%u\n",(unsigned long)(w>>2),(unsigned)(w&3u));
-    }
-    puts("IRQ2 END");
-}
-/* Only an explicit validated request may transmit. No automatic TX at boot.
- * RX stays off; active IRQ capture gets BUSY rather than a hidden mode change. */
+/* Only explicit validated commands may transmit. */
 static uint16_t studio_tx_result(const ir_code_t *code,ir_status_t r){
     state.studio_tx_status=r;
     if(r==IR_REPLAY_SENT){
@@ -648,13 +490,27 @@ static uint16_t studio_tx_result(const ir_code_t *code,ir_status_t r){
         state.studio_carrier=code->carrier_hz;state.studio_timings=code->count;
         state.studio_duration_us=code->total_us;++state.studio_sent;
     }
-    if(diag_ui_page()==UI_USB)diag_ui_studio_replay(&state);
+    if(diag_ui_page()==UI_USB||diag_ui_page()==UI_IR)diag_ui_studio_replay(&state);
     return r==IR_REPLAY_SENT?PRM_OK:(r==IR_TX_COOLDOWN?PRM_BUSY:PRM_BAD_ARGUMENT);
 }
 static bool studio_tx_blocked(void){
     return pr_update_active(&fw_update)||pr_blaster_running(&state.blaster)||
-        state.rx_probe.active||profile_upload.active||wall_upload.active||state.activity_running;
+        profile_upload.active||wall_upload.active||state.activity_running;
 }
+/* A brief carrier burst is a TX-only check, not a device command. */
+static const ir_code_t tx_test_code={
+    .carrier_hz=38000,.duration={8000},.count=1,.total_us=8000,.mark_us=8000
+};
+static void ir_tx_test(void){
+    if(ir_hardware.running||ir_hardware.complete||studio_tx_blocked()||control_macro.active||radio_route.active||update_connecting)
+        state.ir_test_status=IR_TX_COOLDOWN;
+    else{
+        power_cpu_boost();
+        state.ir_test_status=ir_hw_send(&ir_hardware,&tx_test_code,IR_TX_TEST_SENT);
+    }
+    diag_ui_studio_replay(&state);
+}
+
 static uint16_t studio_transmit(const ir_code_t *code,void *ctx) {
     (void)ctx;
     if(ir_hardware.running||ir_hardware.complete||studio_tx_blocked())return PRM_BUSY;
@@ -766,7 +622,7 @@ static uint16_t wallpaper_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,
     }
     if(op==PRM_WALL_BEGIN||op==PRM_WALL_DELETE){
         if(power_commit_busy())return PRM_BUSY;
-    }else if(profile_upload.active||state.activity_running||state.rx_probe.active)return PRM_BUSY;
+    }else if(profile_upload.active||state.activity_running)return PRM_BUSY;
     uint16_t r=PRM_BAD_ARGUMENT;
     if(op==PRM_WALL_BEGIN){
         r=pr_wall_begin(&wall_store,&wall_upload,b,n,now);
@@ -791,11 +647,29 @@ static uint16_t wallpaper_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,
 }
 /* USB diagnostic relay, no radio operation unless an explicit request arrives.
  * This validation checkpoint is restricted to the visible Wireless page. */
+static bool mqtt_usb_extension(const uint8_t *b,size_t n,const prb_link_t *l){
+    if(n<2||b[0]!=PRB_EXT||!pr_mqtt_available(l))return false;
+    switch(b[1]){
+        case PRX_MQTT_BEGIN:{
+            if(n!=9||!prb_u32(b+2))return false;
+            unsigned kind=b[6],len=prb_u16(b+7);
+            return len>=9u&&((kind==PR_MQ_BROKER&&len<=PR_MQ_BROKER_MAX)||(kind==PR_MQ_PUBLISH&&len<=PR_MQ_BODY_MAX));
+        }
+        case PRX_MQTT_PART:return n>=9u&&n<=129u&&prb_u32(b+2)&&prb_u16(b+6)<PR_MQ_BODY_MAX&&n-8u<=PR_MQ_BODY_MAX-prb_u16(b+6);
+        case PRX_MQTT_COMMIT:case PRX_MQTT_STATUS:case PRX_MQTT_CANCEL:return n==6u&&prb_u32(b+2);
+        case PRX_MQTT_BROKER_INFO:case PRX_MQTT_BROKER_CLEAR:return n==3u&&b[2]<PR_MQ_SLOTS;
+        case PRX_CLOCK:return n==10u;
+        case PRX_CA_BEGIN:return n==4u&&prb_u16(b+2)&&prb_u16(b+2)<=4096u;
+        case PRX_CA_PART:return n>=5u&&n<=129u&&prb_u16(b+2)<4096u&&n-4u<=4096u-prb_u16(b+2);
+        case PRX_CA_COMMIT:case PRX_CA_CLEAR:return n==2u;
+        default:return false;
+    }
+}
 static uint16_t bridge_usb_locked(uint8_t op,const uint8_t *b,size_t n,uint32_t now,uint8_t *out,size_t *extra){
     prb_link_t *l=&state.wireless;
     if(op==PRM_BRIDGE_OPEN){
         if(n)return PRM_BAD_ARGUMENT;
-        if(pr_update_active(&fw_update)||pr_lan_busy(&lan_session)||lan_session.stage==PR_LAN_READY||control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running||state.rx_probe.active)return PRM_BUSY;
+        if(pr_update_active(&fw_update)||pr_lan_busy(&lan_session)||lan_session.stage==PR_LAN_READY||control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running)return PRM_BUSY;
         if(l->closing||l->close_requested||bt_intent||bt_bonds.action||(diag_ui_page()==UI_BLUETOOTH&&(l->remote.ble==PRB_STARTING||l->remote.ble==PRB_SCANNING||l->remote.ble==PRB_CONNECTING||l->remote.ble==PRB_ADVERTISING)))return PRM_BUSY;
         studio_wireless=true;studio_wireless_at=now;
         if(!l->enabled)prb_hw_open(l,now);
@@ -831,10 +705,10 @@ static uint16_t bridge_usb_locked(uint8_t op,const uint8_t *b,size_t n,uint32_t 
     if(b[0]==PRB_TCP_LISTEN&&!(l->remote.caps&PRB_CAP_TCP))return PRM_UNSUPPORTED;
     if(b[0]>=PRB_WIFI_CONNECT&&!(l->remote.caps&PRB_CAP_CONNECTIONS))return PRM_UNSUPPORTED;
     if(b[0]==PRB_EXT){
-        /* Studio provisions Wi-Fi, never manipulates the remote's bond store
-           or opens arbitrary listeners through the provisioning interface. */
-        if(n!=2||(b[1]!=PRX_INFO&&b[1]!=PRX_DIAG&&b[1]!=PRX_WIFI_INFO))return PRM_BAD_ARGUMENT;
-        if(!prb_request(l,PRB_EXT,b+1,1,now))return PRM_BUSY;
+        /* Existing read-only queries plus capability-gated, USB-exclusive
+         * MQTT provisioning/publish and TLS trust/time. Never a general relay. */
+        if(!(n==2&&(b[1]==PRX_INFO||b[1]==PRX_DIAG||b[1]==PRX_WIFI_INFO))&&!mqtt_usb_extension(b,n,l))return PRM_BAD_ARGUMENT;
+        if(!prb_request(l,PRB_EXT,b+1,(uint8_t)(n-1u),now))return PRM_BUSY;
     }else if(b[0]==PRB_TCP_LISTEN){
         /* Studio asks the RP2040 application to enable its local web service;
            only a generic listen port and lease are sent to the ESP32. */
@@ -882,6 +756,42 @@ static uint16_t profile_commit(const pdp_view_t *candidate,uint8_t *out,size_t *
     if(screen==UI_HOME||screen==UI_DEVICES||screen==UI_ACTIVITIES||screen==UI_STORAGE||screen==UI_BUTTON_MAP)diag_ui_open(screen,&state);
     profile_info(&profile_store.dir.entries[profile_store.committed].view,out,extra);
     return PRM_OK;
+}
+/* Explicit local creation from a selected saved HID-host identity. The
+ * bond store is owned by ESP32; keep only the profile's identity/payload. */
+static void hid_create_local(unsigned index){
+    uint8_t peer[7]={0},id[16];uint8_t error=0;
+    pr_net_begin();
+    prb_link_t *l=&state.wireless;
+    if(studio_wireless||bt_intent||bt_bonds.action||!l->bond_valid||index>=l->bond_count||!pr_bond_idle(l->remote.ble))
+        error=6;
+    else if(!l->ext_v1||!(l->ext_features&PRX_F_HID))error=7;
+    else{peer[0]=l->bonds[index].type;memcpy(peer+1,l->bonds[index].addr,6);}
+    pr_net_end();
+    if(!error&&power_commit_busy())error=6;
+    if(!error){
+        pr_hid_profile_id(id,peer);
+        for(unsigned i=0;i<profile_store.dir.capacity;++i)if(profile_store.dir.entries[i].used&&!memcmp(profile_store.dir.entries[i].view.id,id,16)){
+            if(pdp_store_select(&profile_store,i)){active_changed();state.profile=&profile_store.view;show_page(UI_PROFILE);return;}
+            error=7;break;
+        }
+    }
+    if(!error){
+        pdp_view_t candidate;
+        if(!profile_store.available||!pr_hid_profile_build(profile_upload.bytes,sizeof profile_upload.bytes,peer,&candidate))error=7;
+        else if(touch_poll_busy()||!pr_net_local_flash_begin())error=6;
+        else{
+            power_cpu_boost();
+            uint16_t result=pdp_store_commit(&profile_store,&candidate);
+            pr_net_local_flash_end();
+            if(result==PRM_OK&&pdp_store_select(&profile_store,profile_store.committed)){
+                state.profile=&profile_store.view;state.profile_persistent=profile_store.persistent;
+                active_changed();show_page(UI_PROFILE);return;
+            }
+            error=result==PRM_NO_SPACE?5:7;
+        }
+    }
+    pr_net_begin();state.wireless.bond_error=error;pr_net_end();status_dirty=true;
 }
 static uint16_t profile_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,uint8_t *out,size_t *extra,void *ctx){
     (void)ctx;*extra=0;
@@ -967,7 +877,7 @@ static uint16_t profile_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,ui
         return PRM_OK;
     }
     if(op==PRM_PROFILE_SELECT){
-        if(control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running||state.rx_probe.active)return PRM_BUSY;
+        if(control_macro.active||radio_route.active||profile_upload.active||wall_upload.active||state.activity_running)return PRM_BUSY;
         bool changed=n==21u&&b[0]!=profile_store.dir.selected;
         uint16_t result=pdp_store_select_checked(&profile_store,b,n);
         if(result!=PRM_OK)return result;
@@ -992,7 +902,7 @@ static uint16_t profile_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,ui
         if(profile_upload.active&&prm_get32(b)!=profile_upload.token)return PRM_BAD_ARGUMENT;
         profile_upload.active=false;profile_upload_changed();return PRM_OK;
     }
-    if(control_macro.active||radio_route.active||state.activity_running||state.rx_probe.active)return PRM_BUSY;
+    if(control_macro.active||radio_route.active||state.activity_running)return PRM_BUSY;
     if(op==PRM_DELETE_PROFILE){
         if(profile_upload.active)return PRM_BUSY;
         if(n!=21)return PRM_BAD_ARGUMENT;
@@ -1024,6 +934,36 @@ static uint16_t profile_usb(uint8_t op,const uint8_t *b,size_t n,uint32_t now,ui
     }
     profile_upload_changed();return status;
 }
+static void mqtt_local_request(uint32_t now){
+    static pr_mqtt_request_t request;
+    if(!diag_ui_mqtt_take(&request)){pr_mqtt_wipe(&request,sizeof request);diag_ui_mqtt_result(&state,false);return;}
+    bool conflict=studio_wireless||bt_intent||bt_bonds.action||power_commit_busy()||
+        pr_lan_busy(&lan_session)||wifi_candidate.len||wifi_verified||fw_install_pending||mqtt_cancel_pending;
+    if(conflict){
+        state.mqtt=(pr_mqtt_view_t){.slot=request.slot,.state=PR_MQ_BUSY};
+    }else{
+        radio_cancel_local(); /* retire any prepare-only HID work first */
+        if(pr_mqtt_start(&radio_route.mqtt,request.kind,request.slot,request.body,request.len,now)){
+            radio_route.active=true;radio_route.type=PDP_ROUTE_MQTT;
+            state.mqtt=radio_route.mqtt.result;state.mqtt_busy=true;
+            power_cpu_boost();
+        }else state.mqtt=(pr_mqtt_view_t){.slot=request.slot,.state=PR_MQ_REJECTED,.reason=PR_MQ_ERR_DATA};
+    }
+    pr_mqtt_wipe(&request,sizeof request);
+    diag_ui_mqtt_result(&state,true);status_dirty=true;
+}
+/* Called under the existing short network lease. Update UI state only;
+ * display work is performed later on core 0, after releasing the lease. */
+static void mqtt_local_tick(prb_link_t *l,uint32_t now){
+    if(!state.mqtt_busy)return;
+    ir_status_t result=pr_mqtt_job_step(&radio_route.mqtt,l,&wifi_session,now);
+    if(result==IR_TX_COOLDOWN)return;
+    state.mqtt=radio_route.mqtt.result;state.mqtt_busy=false;
+    if(result==IR_REPLAY_SENT&&radio_route.mqtt.req.kind==PR_MQ_PUBLISH){
+        radio_lease=now;radio_lease_valid=true;radio_lease_hid=false;hid_prepare_lease=false;
+    }
+    pr_route_cancel(&radio_route);last_input=now;status_dirty=true;
+}
 static ir_status_t command_dispatch(const pdp_view_t *v,unsigned index,uint32_t now,bool repeat,unsigned owner){
     if(pr_blaster_running(&state.blaster))return IR_TX_ERROR;
     if(ir_hardware.running&&!ir_hw_owned(&ir_hardware,owner))return IR_TX_COOLDOWN;
@@ -1032,17 +972,29 @@ static ir_status_t command_dispatch(const pdp_view_t *v,unsigned index,uint32_t 
         static ir_code_t code;if(!pdp_code(v,index,&code))return IR_NO_CODE;
         power_cpu_boost();return ir_hw_send_async(&ir_hardware,&code,IR_REPLAY_SENT,repeat,owner,index);
     }
-    if(type!=PDP_ROUTE_UDP&&type!=PDP_ROUTE_BLE)return IR_NO_CODE;
-    if(studio_wireless||bt_intent||bt_bonds.action||diag_ui_page()==UI_BLUETOOTH||diag_ui_page()==UI_WIRELESS)return IR_TX_ERROR;
+    if(type!=PDP_ROUTE_UDP&&type!=PDP_ROUTE_BLE&&type!=PDP_ROUTE_HID&&type!=PDP_ROUTE_MQTT)return IR_NO_CODE;
+    if(state.mqtt_busy||studio_wireless||bt_intent||bt_bonds.action||diag_ui_page()==UI_BLUETOOTH||diag_ui_page()==UI_WIRELESS)return IR_TX_ERROR;
     power_cpu_boost();
     pr_net_begin();
-    ir_status_t result=pr_route_step(&radio_route,&state.wireless,&wifi_session,type,payload,n,now);
+    prb_link_t*l=&state.wireless;
+    l->hid_battery_valid=battery_estimate_valid(&state.battery);l->hid_battery=state.battery.level;
+    if(hid_cancel_pending){l->hid_cancel_token=hid_cancel_pending;hid_cancel_pending=0;}
+    if(l->hid_cancel_token)pr_hid_cancel_tick(l,now);
+    if(mqtt_cancel_pending){l->mqtt_cancel_token=mqtt_cancel_pending;mqtt_cancel_pending=0;}
+    if(l->mqtt_cancel_token)pr_mqtt_cancel_tick(l,now);
+    if(type==PDP_ROUTE_HID){
+        /* The real command supersedes a no-input warmup. The modem adopts
+         * a matching in-flight connection instead of restarting it. */
+        hid_prepare_pending=false;hid_prepare_token=0;hid_prepare_lease=false;
+    }
+    ir_status_t result=(l->mqtt_cancel_token||l->hid_cancel_token||(!radio_route.active&&l->pending&&l->op==PRB_EXT&&l->tx[6]==PRX_HID_TX_CANCEL))?
+        IR_TX_COOLDOWN:pr_route_step(&radio_route,l,&wifi_session,type,payload,n,now);
     pr_net_end();
-    if(result==IR_REPLAY_SENT){radio_lease=now;radio_lease_valid=true;}
+    if(result==IR_REPLAY_SENT){radio_lease=now;radio_lease_valid=true;radio_lease_hid=type==PDP_ROUTE_HID;hid_prepare_lease=false;}
     return result;
 }
 static ir_status_t profile_send(unsigned index,uint8_t input_slot,bool quiet_cooldown){
-    if(!pr_ui_routes_keys(diag_ui_page())||profile_upload.active||wall_upload.active||state.rx_probe.active)return IR_TX_ERROR;
+    if(!pr_ui_routes_keys(diag_ui_page())||profile_upload.active||wall_upload.active)return IR_TX_ERROR;
     const pdp_view_t *v=&profile_store.view;
     const uint8_t *payload;size_t payload_len;
     unsigned type=pdp_route(v,index,&payload,&payload_len);
@@ -1057,6 +1009,7 @@ static ir_status_t profile_send(unsigned index,uint8_t input_slot,bool quiet_coo
         if(result!=IR_TX_COOLDOWN&&input_slot<PDP_KEY_COUNT&&key_repeat.key==(uint16_t)(1u<<input_slot))pr_key_hold_clear(&key_repeat);
     }else result=command_dispatch(v,index,now_ms(),key_repeat.inflight_repeat||
         (input_slot==PR_KEY_TOUCH&&key_repeat.count&&key_repeat.queue[key_repeat.head].touch_repeat),PR_IR_OWNER_KEY);
+    if(type==PDP_ROUTE_MQTT&&result!=IR_TX_COOLDOWN&&input_slot<PDP_KEY_COUNT&&key_repeat.key==(uint16_t)(1u<<input_slot))pr_key_hold_clear(&key_repeat);
     state.profile_radio_busy=radio_route.active;
     /* A held key waiting for the global hardware cooldown must not cause
      * continuous redraws or be recorded as another successful send. */
@@ -1067,7 +1020,6 @@ static ir_status_t profile_send(unsigned index,uint8_t input_slot,bool quiet_coo
     state.profile_tx_status=result;
     if(result==IR_REPLAY_SENT)++state.profile_sent;
     if(changed||result==IR_REPLAY_SENT)diag_ui_profile_feedback(&state);
-    if(result!=IR_TX_COOLDOWN)printf("KEY TX slot=%u index=%u result=%u sent=%lu\n",(unsigned)input_slot,index,(unsigned)result,(unsigned long)state.profile_sent);
     return result;
 }
 static void activity_sync(void){
@@ -1079,10 +1031,10 @@ static void activity_sync(void){
 }
 static void activity_stop_pending(void){
     ir_hw_forget(&ir_hardware,PR_IR_OWNER_ACTIVITY);
-    pr_route_cancel(&radio_route);state.profile_radio_busy=false;pr_activity_cancel(&activity);activity_sync();
+    radio_cancel_local();state.profile_radio_busy=false;pr_activity_cancel(&activity);activity_sync();
 }
 static void activity_start_slot(unsigned slot,bool end,uint32_t now){
-    if(profile_upload.active||wall_upload.active||state.rx_probe.active)return;
+    if(profile_upload.active||wall_upload.active)return;
     route_reset();
     if(pr_activity_begin(&activity,&profile_store.dir,slot,end,now)){
         state.profile_dispatch_valid=false;state.profile_key_notice=0;state.profile_tx_status=IR_IDLE;
@@ -1122,7 +1074,7 @@ static void activity_update(uint32_t now){
 }
 static prm_context_t studio_context(void){
     return (prm_context_t){.battery=&state.battery,.flash_ok=state.flash_ok,.transmit=studio_transmit,
-        .profile=profile_usb,.profile_caps=PRM_CAP_PDP4_VALIDATE|(profile_store.available?PRM_CAP_PDP4_INSTALL:0u)|PRM_CAP_LAN_RPC|PRM_CAP_WIFI_PERSIST|PRM_CAP_ACTIVITY_MACRO|PRM_CAP_IR_EXTENDED|PRM_CAP_IR_REPEAT|PRM_CAP_PDP3|PRM_CAP_RUNTIME|PRM_CAP_BRIDGE|PRM_CAP_BRIDGE_V1|PRM_CAP_POWER_POLICY|PRM_CAP_LONG_SPACE|PRM_CAP_APPEARANCE|(wall_store.available?PRM_CAP_WALLPAPER:0u)|(profile_store.available?(PRM_CAP_PROFILE|PRM_CAP_MULTI|PRM_CAP_PROFILE_READ|PRM_CAP_PROFILE_SELECT|(profile_store.persistent?PRM_CAP_PROFILE_PERSIST:0u)):0u)};
+        .profile=profile_usb,.profile_caps=PRM_CAP_MQTT_ROUTE|PRM_CAP_HID_ROUTE|PRM_CAP_PDP4_VALIDATE|(profile_store.available?PRM_CAP_PDP4_INSTALL:0u)|PRM_CAP_LAN_RPC|PRM_CAP_WIFI_PERSIST|PRM_CAP_ACTIVITY_MACRO|PRM_CAP_IR_EXTENDED|PRM_CAP_IR_REPEAT|PRM_CAP_PDP3|PRM_CAP_RUNTIME|PRM_CAP_BRIDGE|PRM_CAP_BRIDGE_V1|PRM_CAP_POWER_POLICY|PRM_CAP_LONG_SPACE|PRM_CAP_APPEARANCE|(wall_store.available?PRM_CAP_WALLPAPER:0u)|(profile_store.available?(PRM_CAP_PROFILE|PRM_CAP_MULTI|PRM_CAP_PROFILE_READ|PRM_CAP_PROFILE_SELECT|(profile_store.persistent?PRM_CAP_PROFILE_PERSIST:0u)):0u)};
 }
 static size_t lan_rpc(const uint8_t *buf,size_t n,uint8_t *out,uint32_t now){
     /* Provisioning and bridge ownership remain USB-exclusive. */
@@ -1138,10 +1090,10 @@ static size_t lan_rpc(const uint8_t *buf,size_t n,uint8_t *out,uint32_t now){
 }
 static void lan_diagnostics(char *out,size_t n,uint32_t now){
     const prb_link_t *l=&state.wireless;
-    snprintf(out,n,"{\"System\":{\"firmware\":\"0.20.2\",\"transport_core\":1,\"uptime_ms\":%lu,\"flash_bytes\":%lu,\"flash_ok\":%s,\"jedec\":\"%02X %02X %02X\"},"
+    snprintf(out,n,"{\"System\":{\"firmware\":\"0.22.1\",\"transport_core\":1,\"uptime_ms\":%lu,\"flash_bytes\":%lu,\"flash_ok\":%s,\"jedec\":\"%02X %02X %02X\"},"
         "\"Power\":{\"battery_mv\":%u,\"battery_adc_valid\":%s,\"battery_estimate_valid\":%s,\"battery_percent\":%u,\"usb_power\":%s,\"brightness\":%u,\"screen_stage\":%u,\"power_state\":\"%s\",\"dormant_entries\":%lu,\"dormant_status\":%u,\"last_dormant_wake\":%u,\"idle_timeout_s\":%lu,\"idle_after_s\":%lu,\"light_sleep_after_s\":%lu,\"deep_sleep_after_s\":%lu},"
         "\"Input\":{\"touch_ready\":%s,\"touch_irq\":%lu,\"touch_errors\":%lu,\"key_raw_mask\":%u,\"key_stable_mask\":%u},"
-        "\"IR\":{\"commands_sent\":%lu,\"raw_probe_active\":%s,\"raw_rising_edges\":%lu,\"raw_falling_edges\":%lu},"
+        "\"IR\":{\"commands_sent\":%lu,\"raw_probe_active\":false,\"raw_rising_edges\":0,\"raw_falling_edges\":0},"
         "\"Wireless\":{\"bridge_online\":%s,\"wifi_state\":%u,\"ble_state\":%u,\"uart_replies\":%lu,\"lan_requests\":%lu,\"uart_baud\":%lu,\"uart_rx_overruns\":%lu,\"uart_hw_errors\":%lu,\"tcp_block_bytes\":%u,\"bulk_replies\":%lu,\"uart_timeouts\":%lu,\"baud_fallbacks\":%lu,\"wifi_recoveries\":%lu,\"last_wifi_error\":%lu},"
         "\"HTTP transport\":{\"tcp_roundtrips\":%lu,\"uart_rtt_last_ms\":%lu,\"uart_rtt_avg_ms\":%lu,\"uart_rtt_max_ms\":%lu,\"crc_errors\":%lu,\"format_errors\":%lu,\"frame_gaps\":%lu,\"service_gap_max_ms\":%lu,\"service_gaps_over_50ms\":%lu,"
         "\"http_completed\":%lu,\"http_failed\":%lu,\"http_last_ms\":%lu,\"http_request_ms\":%lu,\"http_send_ms\":%lu,\"http_last_bytes\":%u,\"http_outcome\":%u,\"http_busy_replies\":%lu},"
@@ -1151,7 +1103,7 @@ static void lan_diagnostics(char *out,size_t n,uint32_t now){
         (unsigned long)state.dormant.entries,(unsigned)state.dormant.status,(unsigned)state.dormant.last_wake,(unsigned long)state.policy.idle_s,
         (unsigned long)state.policy.dim_s,(unsigned long)state.policy.sleep_s,(unsigned long)state.policy.idle_s,
         state.touch_ready?"true":"false",(unsigned long)state.irq_count,(unsigned long)state.errors,state.keys.raw,state.keys.stable,
-        (unsigned long)state.profile_sent,state.rx_probe.active?"true":"false",(unsigned long)state.rx_probe.rise,(unsigned long)state.rx_probe.fall,
+        (unsigned long)state.profile_sent,
         l->online?"true":"false",l->remote.wifi,l->remote.ble,(unsigned long)l->valid_replies,(unsigned long)lan_parser.ok,
         (unsigned long)(l->online?prb_current_baud(l):0u),(unsigned long)l->rx_overruns,(unsigned long)l->uart_errors,(unsigned)(prb_bulk_supported(l)?PRB_BULK_BLOCK:PRB_TCP_TX_MAX),(unsigned long)l->bulk_replies,(unsigned long)l->link_timeouts,(unsigned long)l->baud_failures,(unsigned long)lan_session.total_recoveries,(unsigned long)lan_session.last_error,
         (unsigned long)l->tcp_roundtrips,(unsigned long)l->tcp_last_ms,(unsigned long)((l->tcp_avg_q8+128u)/256u),(unsigned long)l->tcp_max_ms,
@@ -1162,7 +1114,9 @@ static void lan_diagnostics(char *out,size_t n,uint32_t now){
         (unsigned)web_service.end_reason,(unsigned long)web_service.busy_replies,
         profile_store.available?"true":"false",wall_store.available?"true":"false",pr_update_name(fw_update.state));
 }
-static void studio_service(void){
+/* Keep the existing large USB reply buffer off the persistent main-loop
+ * stack frame, regardless of changes to compiler inlining heuristics. */
+static __attribute__((noinline)) void studio_service(void){
     prm_context_t ctx=studio_context();ctx.transmit=studio_usb_transmit;
     uint8_t response[PRM_REPLY_MAX];
     /* Binary protocol only: never route payload bytes into legacy shortcuts. */
@@ -1227,17 +1181,13 @@ static void matrix_update_raw(uint32_t now,uint16_t sampled) {
     }
     route_inhibit&=(uint16_t)(state.keys.raw|state.keys.stable);
     if(state.keys.presses || state.keys.releases) {
-        printf("KEY down=%04X up=%04X held=%04X passed=%u/15%s\n",
-            (unsigned)state.keys.presses,(unsigned)state.keys.releases,
-            (unsigned)state.keys.stable,key_passed(&state.keys),
-            state.keys.stable&0x8000u?" SPARE ACTIVE":"");
         if((state.keys.presses|state.keys.releases)&KEY_VALID_MASK)last_user_input=now;
         if(state.keys.presses&KEY_VALID_MASK)power_wake(now,true);
         diag_ui_keys(&state);
     }
     uint16_t presses=(uint16_t)(state.keys.presses&~route_inhibit&KEY_VALID_MASK);
     bool allowed=!manual_sleep&&state.screen_stage<PR_POWER_LIGHT_SLEEP&&page_routes&&
-        !profile_upload.active&&!wall_upload.active&&!state.rx_probe.active&&
+        !profile_upload.active&&!wall_upload.active&&
         profile_store.view.count!=0;
     if(presses&&layout_contact.active)layout_contact.invalid=true;
     if(allowed&&presses&&state.activity_running){
@@ -1251,19 +1201,11 @@ static void matrix_update_raw(uint32_t now,uint16_t sampled) {
     if(!allowed){
         ir_hw_forget(&ir_hardware,PR_IR_OWNER_KEY);
         pr_macro_cancel(&control_macro);
-        if(!state.activity_running)pr_route_cancel(&radio_route);
+        if(!state.activity_running&&!state.mqtt_busy)radio_cancel_local();
         if(page_routes&&state.keys.presses&&profile_store.view.count){
             state.profile_key_notice=3;diag_ui_profile_feedback(&state);
         }
         return;
-    }
-    if(presses){
-        for(unsigned k=0;k<PDP_KEY_COUNT;k++)if(presses&(1u<<k)){
-            unsigned c=profile_store.view.keys[k];
-            printf("KEY ROUTE slot=%u index=%u label=%s raw=%04X stable=%04X\n",k,c,
-                   c<profile_store.view.count?pdp_label(&profile_store.view,c):"<unmapped>",
-                   (unsigned)state.keys.raw,(unsigned)state.keys.stable);
-        }
     }
     if(presses||key_repeat.overflow||key_repeat.unmapped){
         uint8_t before_notice=state.profile_key_notice;
@@ -1334,15 +1276,6 @@ static void probe_touch(void) {
            state.touch_ready?"register access OK":"no register response");
     status_dirty=true;
 }
-static void remap(void) {
-    state.mapped=state.have_sample &&
-        touch_map(state.sample,state.transform,&state.x,&state.y);
-    printf("Mapping swap=%u mirror_x=%u mirror_y=%u\n",
-           (unsigned)state.transform.swap_xy,(unsigned)state.transform.mirror_x,
-           (unsigned)state.transform.mirror_y);
-    diag_ui_clear_touch();
-    status_dirty=true;
-}
 /* Preserve selection identity across a gesture: USB profile transfers may
  * mutate the directory even while the displayed library page stays open. */
 static uint32_t directory_signature(void){
@@ -1360,6 +1293,12 @@ static void open_selected_profile(bool start){
         if(changed)active_changed();
         else if(!state.prefs.active_known&&profile_store.view.version2)active_remember();
         show_page(UI_PROFILE);
+        /* Only a user-opened profile with exactly one HID identity may
+         * wake/preconnect the modem. No preparation on boot, import, or
+         * ambiguous multi-host activities. Actual key dispatch has priority. */
+        if(!studio_wireless&&!bt_intent&&!bt_bonds.action&&pr_hid_profile_peer(&profile_store.view,hid_prepare_peer)){
+            hid_prepare_pending=true;hid_prepare_until=now_ms()+PRX_HID_PREPARE_LIMIT_MS;
+        }
         if(start&&profile_store.view.kind&&!state.activity_running)activity_start_slot(slot,false,now_ms());
     }
 }
@@ -1371,6 +1310,7 @@ static bool layout_contact_current(void){
 }
 static void layout_enqueue(pdp4_input_event_t e){
     if(e.command>=profile_store.view.count||state.activity_running)return;
+    if(e.repeat){const uint8_t *p;size_t n;if(pdp_route(&profile_store.view,e.command,&p,&n)==PDP_ROUTE_MQTT)return;}
     if(!pr_key_enqueue_kind(&key_repeat,e.command,PR_KEY_TOUCH,e.repeat)){
         state.profile_key_notice=2;diag_ui_profile_feedback(&state);
     }else state.profile_key_notice=0;
@@ -1494,7 +1434,7 @@ static bool power_touch_sleep_step(touch_result_t result,uint32_t now,bool irq_h
 static bool blaster_conflict(void){
     return pr_update_active(&fw_update)||fw_install_pending||control_macro.active||
         radio_route.active||profile_upload.active||wall_upload.active||
-        activity.running||state.activity_running||state.rx_probe.active||
+        activity.running||state.activity_running||
         key_repeat.count||key_repeat.inflight;
 }
 static ir_status_t blaster_send(const ir_code_t *code,void *ctx){
@@ -1532,10 +1472,7 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
         }
         if (result==TOUCH_BAD_FRAME) {
             consecutive_io_errors=0;
-            if ((uint32_t)(now-last_log)>=200u) {
-                puts("CST3530 invalid frame/checksum; check touch wiring.");
-                last_log=now;
-            }
+
         }
     } else {
         consecutive_io_errors=0;
@@ -1553,7 +1490,6 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
             profile_control_release(now);
             contact_blocked=false;brightness_drag=false;
             status_dirty=true;
-            puts("TOUCH UP");
         }
         return;
     }
@@ -1566,17 +1502,6 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
     last_contact=now;last_user_input=now;
     state.mapped=touch_map(sample,state.transform,&state.x,&state.y);
     if (first || moved) status_dirty=true;
-    if (first || (moved && (uint32_t)(now-last_log)>=80u)) {
-        if (state.mapped)
-            printf("TOUCH %s raw=%u,%u mapped=%u,%u count=%u pressure=%u\n",
-                   first?"DOWN":"MOVE",(unsigned)sample.x,(unsigned)sample.y,
-                   (unsigned)state.x,(unsigned)state.y,(unsigned)sample.count,
-                   (unsigned)sample.pressure);
-        else
-            printf("TOUCH raw=%u,%u outside portrait bounds; try s/x/y\n",
-                   (unsigned)sample.x,(unsigned)sample.y);
-        last_log=now;
-    }
     if(first&&power_wake(now,true)){contact_blocked=true;return;}
     if(!state.mapped||contact_blocked||dormant_touch_guard){if(control_gesture.active){control_gesture.invalid=true;layout_contact.invalid=true;diag_ui_touch_feedback(0,0,false);}return;}
     ui_page_t before=diag_ui_page();
@@ -1638,19 +1563,26 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
         route_page_change(before,diag_ui_page());
         if(action==UI_ACTION_BLASTER_OPEN){
             contact_blocked=true;
+            blaster_return=before;
             pr_blaster_prepare(&state.blaster);
             show_page(UI_IR_BLASTER);
             return;
         }
         if(action>=UI_ACTION_BLASTER_REGION&&action<=UI_ACTION_BLASTER_EXIT){
             contact_blocked=true;
-            if(action==UI_ACTION_BLASTER_EXIT){pr_blaster_stop(&state.blaster);show_page(UI_SYSTEM);return;}
+            if(action==UI_ACTION_BLASTER_EXIT){pr_blaster_stop(&state.blaster);show_page(blaster_return);return;}
             if(action==UI_ACTION_BLASTER_REGION)pr_blaster_region(&state.blaster,!state.blaster.eu);
             else if(action==UI_ACTION_BLASTER_START){
                 if(blaster_conflict())state.blaster.status=PR_BLASTER_BUSY;
                 else pr_blaster_start(&state.blaster,now);
             }else if(action==UI_ACTION_BLASTER_STOP){ir_hw_forget(&ir_hardware,PR_IR_OWNER_BLASTER);pr_blaster_stop(&state.blaster);}
             last_input=now;status_dirty=true;return;
+        }
+        if(action==UI_ACTION_MQTT_REQUEST||action==UI_ACTION_MQTT_CANCEL){
+            contact_blocked=true;
+            if(action==UI_ACTION_MQTT_REQUEST)mqtt_local_request(now);
+            else if(state.mqtt_busy)radio_cancel_local();
+            return;
         }
         if(action==UI_ACTION_ACTIVITY_END){contact_blocked=true;activity_end_global(now);return;}
         if(action==UI_ACTION_PROFILE_RENAME){
@@ -1752,6 +1684,7 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
             }
             network_ui_sync();diag_ui_status(&state);status_dirty=true;return;
         }
+        if(action==UI_ACTION_BT_HID_CREATE){contact_blocked=true;hid_create_local(diag_ui_bt_selected());return;}
         if(action>=UI_ACTION_BT_SAVED&&action<=UI_ACTION_BT_RECONNECT){
             PR_NET_LEASE;
             contact_blocked=true;prb_link_t *l=&state.wireless;
@@ -1865,38 +1798,8 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
             }
             return;
         }
-        if(action==UI_ACTION_IR_LOOP_VIEW){
-            contact_blocked=true;
-            if(!state.rx_probe.active){
-                state.loop_view=!state.loop_view;
-                state.loop.detail=PR_LOOP_OVERVIEW;
-                diag_ui_open(UI_IR,&state);
-            }
-            return;
-        }
-        if(action==UI_ACTION_IR_LOOP_OPEN||action==UI_ACTION_IR_LOOP_COVER){
-            contact_blocked=true;rx_loop_start(action==UI_ACTION_IR_LOOP_COVER?1u:0u);return;
-        }
-        if(action==UI_ACTION_IR_LOOP_DETAIL){
-            contact_blocked=true;
-            if(!state.rx_probe.active){
-                if(state.loop.detail<PR_LOOP_FREQ_COUNT)state.loop.detail=PR_LOOP_OVERVIEW;
-                else if(state.y>=92u&&state.y<224u)state.loop.detail=(uint8_t)((state.y-92u)/22u);
-                diag_ui_open(UI_IR,&state);
-            }
-            return;
-        }
-        if(action==UI_ACTION_IR_PROBE_TOGGLE){
-            contact_blocked=true;
-            if(state.rx_probe.active)rx_stop();else if(!state.loop_view)rx_start();
-            return;
-        }
-        if(action==UI_ACTION_RAW_DETAIL){
-            contact_blocked=true;state.rx_probe.detail_view=!state.rx_probe.detail_view;
-            diag_ui_rx_probe(&state);return;
-        }
-        if(action==UI_ACTION_IR_PROBE_BACK){
-            contact_blocked=true;show_page(UI_DIAGNOSTICS);return;
+        if(action==UI_ACTION_IR_TX_TEST){
+            contact_blocked=true;ir_tx_test();return;
         }
         if(action==UI_ACTION_STUDIO_REPLAY) {
             contact_blocked=true;
@@ -2119,52 +2022,34 @@ int main(void) {
     display_brightness(state.policy.brightness);
     if(state.prefs.startup_animation)diag_ui_splash();
     show_page(UI_HOME);
+    pr_mqtt_seed(update_token(now_ms()));
     pr_net_start();
-    report();
-    uint32_t last_report=now_ms(), last_poll=last_report, last_ui=last_report;
-    last_input=last_report;lan_last_use=last_report;deep_retry_at=0;
-    uint32_t last_keys=last_report,last_pins=last_report,last_adc=last_report;
+    uint32_t started=now_ms(), last_poll=started, last_ui=started;
+    last_input=started;lan_last_use=started;deep_retry_at=0;
+    uint32_t last_keys=started,last_pins=started,last_adc=started;
     display_set_wait_hook(ui_hardware_pump);
     while (true) {
-        uint32_t loop_started=time_us_32();
         ir_hw_service(&ir_hardware);display_service();
         if(display_take_fault()&&state.screen_stage<PR_POWER_LIGHT_SLEEP)diag_ui_open(diag_ui_page(),&state);
         pr_net_refresh();
         ui_touch_dispatch(&last_keys);
         pdp_expire(&profile_upload,now_ms());pr_wall_expire(&wall_upload,now_ms());profile_upload_changed();
-        rx_update(now_ms());
         if(!pr_usb_text_mode)studio_service();
         int c=pr_usb_text_mode?getchar_timeout_us(1000):-1;
-        // Only stop/arm aliases are accepted while acquiring.
         if(c>=0){usb_activity_seen=true;last_usb_activity=now_ms();power_wake(now_ms(),true);}
-        if(state.rx_probe.active && c>=0 && c!='l' && c!='L' && c!='q' && c!='Q' && c!=27) c=-1;
         switch(c) {
             case 'i': case 'I': report(); break;
             case 'd': case 'D': show_color(); break;
-            case '[': display_use_safe_bus(true);show_page(UI_DISPLAY);break;
-            case ']': display_use_safe_bus(false);show_page(UI_DISPLAY);break;
             case 'u': case 'U': show_page(UI_TOUCH); break;
             case 'm': case 'M': show_page(UI_HOME); break;
             case 'g': case 'G': show_page(UI_SETTINGS); break;
             case 'j': case 'J': show_page(UI_DIAGNOSTICS); break;
             case 'k': case 'K': show_page(UI_MATRIX); break;
             case 'n': case 'N': show_page(UI_IR); break;
-            case 'l': case 'L': case 'q': case 'Q':
-                if(state.rx_probe.active)rx_stop();else{show_page(UI_IR);rx_start();}break;
-            case 27: rx_stop();break;
             case 'e': case 'E': if(state.studio_code_valid)(void)studio_transmit(&studio_code,NULL);break;
-            case '*': rx_dump();break;
             case 'r': case 'R': reset_keys(); break;
             case 'v': case 'V': show_page(UI_POWER); break;
-            case 'f': case 'F': toggle_cell(); break;
-            case 'p': case 'P': replay_splash(); break;
-            case 'h': case 'H': display_backlight(true); puts("GP7 commanded HIGH."); break;
-            case 'b': case 'B': display_backlight(false); puts("GP7 commanded LOW."); break;
             case 't': case 'T': probe_touch(); break;
-            case 'a': case 'A': touch_scan(); break;
-            case 'x': case 'X': state.transform.mirror_x=!state.transform.mirror_x; remap(); break;
-            case 'y': case 'Y': state.transform.mirror_y=!state.transform.mirror_y; remap(); break;
-            case 's': case 'S': state.transform.swap_xy=!state.transform.swap_xy; remap(); break;
             case 'c': case 'C': diag_ui_clear_touch(); break;
             default: break;
         }
@@ -2174,10 +2059,17 @@ int main(void) {
         bool bt_open=diag_ui_page()==UI_BLUETOOTH&&state.screen_stage<PR_POWER_LIGHT_SLEEP;
         if(studio_wireless&&(uint32_t)(now-studio_wireless_at)>30000u)studio_wireless=false;
         bool lan=wl->online&&wl->remote.wifi==PRB_CONNECTED&&wl->detail.lan_seconds;
-        if(radio_lease_valid&&(uint32_t)(now-radio_lease)>=PR_ROUTE_LEASE_MS)radio_lease_valid=false;
+        if(radio_lease_valid&&((uint32_t)(now-radio_lease)>=(radio_lease_hid?PR_HID_LEASE_MS:PR_ROUTE_LEASE_MS)||
+           (radio_lease_hid&&state.screen_stage>=PR_POWER_LIGHT_SLEEP)))radio_lease_valid=false;
         power_lan_idle_tick(now,lan);
-        bool wanted=pr_lan_busy(&lan_session)||lan_session.stage==PR_LAN_READY||pr_update_active(&fw_update)||radio_route.active||radio_lease_valid||studio_wireless||(lan&&!deep_draining)||((bt_open||diag_ui_page()==UI_WIRELESS)&&state.screen_stage<PR_POWER_LIGHT_SLEEP);
-        if((radio_route.active||pr_lan_busy(&lan_session))&&!wl->enabled&&lan_session.stage!=PR_LAN_STOP)prb_hw_open(wl,now);
+        if(hid_prepare_pending&&(prb_due(now,hid_prepare_until)||state.screen_stage>=PR_POWER_LIGHT_SLEEP||diag_ui_page()!=UI_PROFILE||
+           studio_wireless||bt_intent||bt_bonds.action||pr_update_active(&fw_update)))hid_prepare_pending=false;
+        if(hid_cancel_pending){wl->hid_cancel_token=hid_cancel_pending;hid_cancel_pending=0;}
+        if(wl->hid_cancel_token)pr_hid_cancel_tick(wl,now);
+        if(mqtt_cancel_pending){wl->mqtt_cancel_token=mqtt_cancel_pending;mqtt_cancel_pending=0;}
+        if(wl->mqtt_cancel_token)pr_mqtt_cancel_tick(wl,now);
+        bool wanted=pr_lan_busy(&lan_session)||lan_session.stage==PR_LAN_READY||pr_update_active(&fw_update)||radio_route.active||radio_lease_valid||hid_prepare_pending||(wl->enabled&&(wl->hid_cancel_token||wl->mqtt_cancel_token))||studio_wireless||(lan&&!deep_draining)||((bt_open||diag_ui_page()==UI_WIRELESS)&&state.screen_stage<PR_POWER_LIGHT_SLEEP);
+        if((radio_route.active||hid_prepare_pending||pr_lan_busy(&lan_session))&&!wl->enabled&&lan_session.stage!=PR_LAN_STOP)prb_hw_open(wl,now);
 #if defined(PICO_RP2040) && PICO_RP2040
         /* The worker consumes UART responses; compare against the last
          * observed timeout, not two views of the same snapshot. */
@@ -2216,6 +2108,7 @@ int main(void) {
             if(r!=PRM_BUSY){wifi_verified=false;wifi_candidate_acked=false;memset(&wifi_candidate,0,sizeof wifi_candidate);}
         }
         pr_net_begin();
+        mqtt_local_tick(wl,now);
         uint8_t old_lan=lan_session.stage;
         /* Once requested, service listener start/renew independently of
            Studio and activity intents. The link's single pending command
@@ -2244,6 +2137,34 @@ int main(void) {
         bt_was_open=bt_open;
         if(wl->timed_out){bt_intent=0;bt_len=0;if(bt_bonds.action)pr_bond_finish(&bt_bonds,wl,PR_BOND_ERR_LINK);}
         if(bt_open&&!studio_wireless&&bt_bonds.action&&pr_bond_step(&bt_bonds,wl,now))status_dirty=true;
+        /* Background warmup never owns the input queue. It waits behind
+         * existing commands, link housekeeping and activity start/stop. */
+        if(hid_prepare_pending&&!radio_route.active&&!key_repeat.count&&!key_repeat.inflight&&
+           !state.activity_running&&!control_macro.active&&wl->online&&!wl->pending&&!wl->queued_op&&!wl->hid_cancel_token&&
+           !wl->sleeping&&!wl->closing&&!wl->close_requested){
+            if(wl->ext_checked&&!pr_hid_tx_available(wl))hid_prepare_pending=false;
+            else if(wl->remote.power!=PRB_ACTIVE)(void)prb_request(wl,PRB_POWER,(uint8_t[]){PRB_ACTIVE},1,now);
+            else if(!wl->ext_checked)(void)prb_request(wl,PRB_EXT,(uint8_t[]){PRX_INFO},1,now);
+            else{
+                wl->hid_battery_valid=battery_estimate_valid(&state.battery);wl->hid_battery=state.battery.level;
+                uint32_t token=pr_hid_token(wl,now);uint8_t d[13];uint8_t n=pr_hid_tx_data(d,token,wl,hid_prepare_peer,7);
+                if(prb_request(wl,PRB_EXT,d,n,now)){
+                    hid_prepare_pending=false;hid_prepare_token=token;
+                    radio_lease=now;radio_lease_valid=true;radio_lease_hid=true;hid_prepare_lease=true;
+                }
+            }
+        }
+        /* Supply the measured RP battery during pairing and active BLE use.
+         * No radio wake just to report battery, no fabricated estimate. */
+        if(!radio_route.active&&!hid_prepare_pending&&!bt_intent&&!bt_bonds.action&&pr_hid_tx_available(wl)&&
+           wl->online&&!wl->pending&&!wl->queued_op&&!wl->hid_cancel_token&&!wl->sleeping&&!wl->closing&&!wl->close_requested&&
+           wl->remote.power==PRB_ACTIVE&&(bt_open||wl->remote.ble==PRB_CONNECTED)){
+            uint8_t level=battery_estimate_valid(&state.battery)?state.battery.level:255u;
+            if(!wl->hid_battery_sent||level!=wl->hid_battery_last){
+                uint8_t d[]={PRX_HID_BATTERY,level};
+                if(prb_request(wl,PRB_EXT,d,sizeof d,now)){wl->hid_battery_sent=true;wl->hid_battery_last=level;}
+            }
+        }
         if(bt_intent&&!radio_route.active&&!studio_wireless&&wl->online&&!wl->sleeping&&!wl->closing&&!wl->close_requested&&!wl->pending&&!wl->queued_op){
             if(!bt_open&&bt_intent!=PRB_BLE_OFF){bt_intent=0;bt_len=0;}
             else if(!(wl->remote.caps&PRB_CAP_MENUS)){bt_intent=0;bt_len=0;}
@@ -2338,7 +2259,6 @@ int main(void) {
         activity_update(now_ms());
         blaster_tick(now_ms());
         settings_autosave(now_ms());
-        rx_update(now_ms());
         if (status_dirty && !layout_pad_active() && state.screen_stage<PR_POWER_LIGHT_SLEEP && (uint32_t)(now-last_ui)>=120u) {
             last_ui=now;
             if(diag_ui_page()==UI_UPDATE||diag_ui_page()==UI_WIFI_INFO)network_ui_sync();
@@ -2364,13 +2284,6 @@ int main(void) {
             (void)touch_poll_start();
         }
         power_cpu_tick(now_ms());
-        if (pr_usb_text_mode && !state.rx_probe.active && (uint32_t)(now-last_report)>=5000u) {
-            last_report=now;
-            report();
-        }
-        uint32_t loop_elapsed=time_us_32()-loop_started;
-        if(loop_elapsed>ui_loop_max_us)ui_loop_max_us=loop_elapsed;
-        if(loop_elapsed>25000u)++ui_loop_over_25ms;
         sleep_us(pr_power_wait_us(state.screen_stage,power_work_busy(now_ms())||adc_active));
     }
 }

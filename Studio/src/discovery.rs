@@ -3,8 +3,42 @@
 use crate::catalog::Model;
 
 pub const PAGE: usize = 100;
+/// Library display scope. BLE entries are saved HID hosts; ordinary catalog
+/// entries retain their source data and original command types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    #[default]
+    Any,
+    Infrared,
+    Bluetooth,
+    Mqtt,
+}
+pub fn is_hid_catalog(source: &str, category: &str) -> bool {
+    source.eq_ignore_ascii_case(crate::ble_hid::SOURCE)
+        || source.split_once(':').is_some_and(|(prefix, s)| prefix.eq_ignore_ascii_case("local-studio") && s.eq_ignore_ascii_case(crate::ble_hid::SOURCE))
+        || category.eq_ignore_ascii_case("BLE HID")
+}
+pub fn is_mqtt_catalog(source: &str, category: &str) -> bool {
+    source.eq_ignore_ascii_case(crate::mqtt::SOURCE)
+        || source.split_once(':').is_some_and(|(prefix,s)| prefix.eq_ignore_ascii_case("local-studio") && s.eq_ignore_ascii_case(crate::mqtt::SOURCE))
+        || category.eq_ignore_ascii_case(crate::mqtt::CATEGORY)
+}
+pub fn is_network_catalog(source: &str, category: &str) -> bool {
+    is_hid_catalog(source,category) || is_mqtt_catalog(source,category)
+}
+impl Transport {
+    pub fn accepts(self, source: &str, category: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Infrared => !is_network_catalog(source, category),
+            Self::Bluetooth => is_hid_catalog(source, category),
+            Self::Mqtt => is_mqtt_catalog(source, category),
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Search {
+    pub transport: Transport,
     pub query: String,
     pub category: String,
     pub brand: String,
@@ -115,6 +149,10 @@ pub fn family(query: &str, manufacturer: &str) -> Option<(String, String)> {
 }
 
 pub fn source_label(source: &str) -> String {
+    if is_mqtt_catalog(source, "") { return "MQTT · user-defined".into(); }
+    if is_hid_catalog(source, "") {
+        return if source.starts_with("local-studio:") { "BLE HID · indexed copy".into() } else { "BLE HID · known host".into() };
+    }
     if let Some(s) = source.strip_prefix("local-studio:") {
         return format!("Imported · {s}");
     }
@@ -213,6 +251,7 @@ pub fn local_matches(models: &[Model], search: &Search) -> (Vec<usize>, Option<S
             .iter()
             .enumerate()
             .filter(|(_, m)| {
+                if !s.transport.accepts(&m.source, &m.category) { return false; }
                 if !brand.is_empty() && !m.brand.to_lowercase().contains(&brand) {
                     return false;
                 }
@@ -224,6 +263,7 @@ pub fn local_matches(models: &[Model], search: &Search) -> (Vec<usize>, Option<S
                 if !s.source.is_empty() && m.source != s.source {
                     return false;
                 }
+                if s.query.trim().is_empty() { return true; }
                 let hay = format!(
                     "{} {} {} {} {} {}",
                     m.brand,
@@ -281,4 +321,24 @@ pub fn local_matches(models: &[Model], search: &Search) -> (Vec<usize>, Option<S
         }
     }
     (rows, None)
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    #[test]
+    fn local_library_transport_classifies_native_and_indexed_hid() {
+        let models = [
+            Model {source:"fixture".into(),category:"TV".into(),brand:"Test".into(),model:"IR".into(),path:"ir".into(),commands:vec![],original:serde_json::Value::Null},
+            Model {source:crate::ble_hid::SOURCE.into(),category:"BLE HID".into(),brand:"Test".into(),model:"HID".into(),path:"hid".into(),commands:vec![],original:serde_json::Value::Null},
+            Model {source:"local-studio:picorem-ble-hid".into(),category:"Imported".into(),brand:"Test".into(),model:"HID copy".into(),path:"copy".into(),commands:vec![],original:serde_json::Value::Null},
+        ];
+        let all=local_matches(&models,&Search::default()).0;
+        assert_eq!(all.len(),3);
+        let ir=local_matches(&models,&Search {transport:Transport::Infrared,..Default::default()}).0;
+        assert_eq!(ir,vec![0]);
+        let ble=local_matches(&models,&Search {transport:Transport::Bluetooth,query:"Test".into(),..Default::default()}).0;
+        assert_eq!(ble.len(),2);
+        assert!(ble.contains(&1)&&ble.contains(&2));
+    }
 }

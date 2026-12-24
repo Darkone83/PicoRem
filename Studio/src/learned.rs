@@ -30,7 +30,7 @@ pub fn validate(store: &Store) -> Result<()> {
             || e.source.is_empty()
             || e.path.len() > 4096
             || e.license.len() > 4096
-            || ["udp", "ble"].contains(&e.record["kind"].as_str().unwrap_or(""))
+            || ["udp", "ble", "hid", "mqtt"].contains(&e.record["kind"].as_str().unwrap_or(""))
         {
             return Err("Invalid learned IR identity or metadata".into());
         }
@@ -52,7 +52,7 @@ pub fn add_model(store: &mut Store, m: &Model, indices: &[usize]) -> Result<usiz
         .as_array()
         .ok_or("No selected IR commands")?
     {
-        if ["udp", "ble"].contains(&c["kind"].as_str().unwrap_or("")) {
+        if ["udp", "ble", "hid", "mqtt"].contains(&c["kind"].as_str().unwrap_or("")) {
             return Err("Learned IR library accepts IR records only".into());
         }
         let mut record = c.clone();

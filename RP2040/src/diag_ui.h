@@ -5,18 +5,16 @@
 #include "battery.h"
 #include "ir_logic.h"
 #include "ir_blaster_state.h"
-#include "ir_capture_irq.h"
 #include "profile_logic.h"
 #include "power_policy.h"
 #include "runtime_power.h"
 #include "runtime_dormant.h"
 #include "ui_preferences.h"
 #include "bridge_link.h"
-#include "ir_loopback.h"
 typedef enum {
     UI_HOME, UI_DEVICES, UI_SETTINGS, UI_DIAGNOSTICS, UI_TOUCH,
     UI_MATRIX, UI_DISPLAY, UI_SYSTEM, UI_APPEARANCE, UI_COLOR,
-    UI_MENU_MORE, UI_POWER, UI_STORAGE, UI_USB, UI_ACTIVITIES, UI_ADD_DEVICE, UI_IR, UI_PROFILE, UI_PROFILE_REMOVE, UI_POWER_SETTINGS, UI_THEME, UI_PREF_RESET, UI_BUTTON_MAP, UI_WALLPAPER, UI_WALL_PREVIEW, UI_WIRELESS, UI_BLUETOOTH, UI_POWER_MENU, UI_CONNECTIONS, UI_BRIGHTNESS, UI_WIFI_INFO, UI_ACTIVITY_CHOICE, UI_BATTERY_CAL, UI_PROFILE_MANAGE, UI_OSK, UI_UPDATE, UI_IR_BLASTER, UI_LAYOUT_PREVIEW, UI_PAGE_COUNT
+    UI_MENU_MORE, UI_POWER, UI_STORAGE, UI_USB, UI_ACTIVITIES, UI_ADD_DEVICE, UI_IR, UI_PROFILE, UI_PROFILE_REMOVE, UI_POWER_SETTINGS, UI_THEME, UI_PREF_RESET, UI_BUTTON_MAP, UI_WALLPAPER, UI_WALL_PREVIEW, UI_WIRELESS, UI_BLUETOOTH, UI_POWER_MENU, UI_CONNECTIONS, UI_BRIGHTNESS, UI_WIFI_INFO, UI_ACTIVITY_CHOICE, UI_BATTERY_CAL, UI_PROFILE_MANAGE, UI_OSK, UI_UPDATE, UI_IR_BLASTER, UI_LAYOUT_PREVIEW, UI_MQTT, UI_MQTT_BROKER, UI_MQTT_PUBLISH, UI_PAGE_COUNT
 } ui_page_t;
 /* Fail closed: any new settings/diagnostic page is non-routing unless explicitly
  * included here. Browsing normal pages never changes the active profile. */
@@ -24,14 +22,6 @@ static inline bool pr_ui_routes_keys(ui_page_t p){
     return p==UI_HOME||p==UI_DEVICES||p==UI_ACTIVITIES||p==UI_PROFILE||
            p==UI_ADD_DEVICE||p==UI_PROFILE_REMOVE||p==UI_ACTIVITY_CHOICE;
 }
-typedef struct {
-    bool active,en,high,input_ok,initial_high,armed_high,armed_known,detail_view;
-    uint16_t remaining_s;
-    pr_rx_phase_t phase;
-    uint32_t startup_edges,rise,fall,coalesced,count;
-    uint32_t bursts,peak_count,stored,low_min,low_max,high_min,high_max;
-    uint8_t graph[PR_RX_GRAPH],detail[PR_RX_GRAPH];
-} rx_probe_view_t;
 typedef struct {
     bool flash_ok, touch_ready, have_sample, mapped, down;
     touch_sample_t sample;
@@ -51,9 +41,7 @@ typedef struct {
     pr_dormant_info_t dormant;
     bool policy_persistent,policy_dirty,prefs_dirty;
     uint8_t policy_notice;
-    rx_probe_view_t rx_probe;
-    bool loop_view;
-    pr_loopback_t loop;
+    ir_status_t ir_test_status;
     pr_blaster_t blaster;
     bool usb_text_mode,studio_code_valid;
     ir_status_t studio_tx_status;
@@ -78,25 +66,29 @@ typedef struct {
     uint32_t lan_error,lan_key,update_token,update_received,update_total;
     bool wifi_saved,update_power,update_connecting,update_installing;
     const char *update_error,*update_block;
+    pr_mqtt_view_t mqtt;
+    bool mqtt_busy;
 } diag_state_t;
 typedef enum {
     UI_ACTION_NONE, UI_ACTION_CLEAR_TOUCH, UI_ACTION_CLEAR_KEYS,
     UI_ACTION_REPLAY_SPLASH, UI_ACTION_CONFIRM_BATTERY,
-    UI_ACTION_IR_PROBE_TOGGLE, UI_ACTION_IR_PROBE_BACK,
+    UI_ACTION_IR_TX_TEST,
     UI_ACTION_STUDIO_REPLAY, UI_ACTION_USB_MODE,
     UI_ACTION_PROFILE_SEND, UI_ACTION_PROFILE_OPEN, UI_ACTION_ACTIVITY_RUN, UI_ACTION_PROFILE_DELETE,
     UI_ACTION_BRIGHT_DOWN, UI_ACTION_BRIGHT_UP, UI_ACTION_DIM_NEXT, UI_ACTION_SLEEP_NEXT, UI_ACTION_IDLE_NEXT, UI_ACTION_POLICY_SAVE, UI_ACTION_POLICY_SLEEP,
     UI_ACTION_BRIGHT_SLIDER, UI_ACTION_DIM_PREV, UI_ACTION_SLEEP_PREV, UI_ACTION_IDLE_PREV,
     UI_ACTION_THEME_SELECT, UI_ACTION_BOOT_TOGGLE, UI_ACTION_PREF_DEFAULTS, UI_ACTION_TOUCH_RETRY, UI_ACTION_WALL_SELECT,
     UI_ACTION_BRIDGE_LINK, UI_ACTION_BRIDGE_POWER, UI_ACTION_BRIDGE_WIFI,
-    UI_ACTION_BRIDGE_BLE, UI_ACTION_BRIDGE_ADV, UI_ACTION_BRIDGE_RGB, UI_ACTION_BRIDGE_SLEEP, UI_ACTION_BT_SCAN, UI_ACTION_BT_ADV, UI_ACTION_BT_STOP, UI_ACTION_BT_PAIR, UI_ACTION_BT_AUTH, UI_ACTION_BT_SAVED, UI_ACTION_BT_FORGET, UI_ACTION_BT_RECONNECT, UI_ACTION_CPU_TOGGLE, UI_ACTION_PROFILE_START, UI_ACTION_ACTIVITY_END, UI_ACTION_BAT_CAL_APPLY, UI_ACTION_BAT_CAL_RESET, UI_ACTION_PROFILE_RENAME, UI_ACTION_DISPLAY_BUS_TOGGLE, UI_ACTION_RAW_DETAIL, UI_ACTION_LAN_START, UI_ACTION_LAN_STOP, UI_ACTION_WIFI_FORGET, UI_ACTION_UPDATE_ARM, UI_ACTION_UPDATE_CANCEL, UI_ACTION_UPDATE_INSTALL,
+    UI_ACTION_BRIDGE_BLE, UI_ACTION_BRIDGE_ADV, UI_ACTION_BRIDGE_RGB, UI_ACTION_BRIDGE_SLEEP, UI_ACTION_BT_SCAN, UI_ACTION_BT_ADV, UI_ACTION_BT_STOP, UI_ACTION_BT_PAIR, UI_ACTION_BT_AUTH, UI_ACTION_BT_SAVED, UI_ACTION_BT_FORGET, UI_ACTION_BT_RECONNECT, UI_ACTION_CPU_TOGGLE, UI_ACTION_PROFILE_START, UI_ACTION_ACTIVITY_END, UI_ACTION_BAT_CAL_APPLY, UI_ACTION_BAT_CAL_RESET, UI_ACTION_PROFILE_RENAME, UI_ACTION_DISPLAY_BUS_TOGGLE, UI_ACTION_LAN_START, UI_ACTION_LAN_STOP, UI_ACTION_WIFI_FORGET, UI_ACTION_UPDATE_ARM, UI_ACTION_UPDATE_CANCEL, UI_ACTION_UPDATE_INSTALL,
     UI_ACTION_BLASTER_OPEN, UI_ACTION_BLASTER_REGION, UI_ACTION_BLASTER_START, UI_ACTION_BLASTER_STOP, UI_ACTION_BLASTER_EXIT, UI_ACTION_LAYOUT_ACTIVITY_START, UI_ACTION_LAYOUT_ACTIVITY_STOP,
-    UI_ACTION_IR_LOOP_VIEW, UI_ACTION_IR_LOOP_OPEN, UI_ACTION_IR_LOOP_COVER, UI_ACTION_IR_LOOP_DETAIL
+    UI_ACTION_BT_HID_CREATE, UI_ACTION_MQTT_REQUEST, UI_ACTION_MQTT_CANCEL
 } ui_action_t;
 typedef struct {uint8_t slot,kind,id[16];uint32_t generation;char name[32];} ui_delete_target_t;
 const ui_delete_target_t *diag_ui_delete_target(void);
 void diag_ui_delete_result(const diag_state_t *s,uint16_t status);
 const char *diag_ui_osk_text(void);
+bool diag_ui_mqtt_take(pr_mqtt_request_t *request);
+void diag_ui_mqtt_result(const diag_state_t *s,bool started);
 void diag_ui_rename_result(const diag_state_t *s,uint16_t result);
 void diag_ui_open(ui_page_t page, const diag_state_t *s);
 void diag_ui_status(const diag_state_t *s);
@@ -105,7 +97,6 @@ void diag_ui_clear_touch(void);
 void diag_ui_keys(const diag_state_t *s);
 void diag_ui_power(const diag_state_t *s);
 void diag_ui_studio_replay(const diag_state_t *s);
-void diag_ui_rx_probe(const diag_state_t *s);
 ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s);
 ui_page_t diag_ui_page(void);
 /* Library and control-page gestures never dispatch commands. */

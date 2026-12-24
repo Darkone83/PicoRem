@@ -12,8 +12,8 @@
 #include "ir_pio_wave.h"
 
 #define PR_IR_TX 21u
-#define PR_IR_RX 23u
-#define PR_IR_RX_EN 24u
+#define PR_UNUSED_IR_INPUT 23u
+#define PR_UNUSED_IR_ENABLE 24u
 #define IR_TX_GAP_US 50000u /* Fallback silence after an unpaced frame. */
 
 typedef struct {
@@ -29,14 +29,21 @@ typedef struct {
     int sm,dma;
     unsigned offset;
     uint32_t words[PR_IR_PIO_WORDS];
-    uint32_t async_frames,fallback_frames,timeouts;
 } ir_hw_state_t;
 
 static inline void ir_hw_idle(void) {
     /* SIO output latch and OE are set before exposing the pins. */
     gpio_init(PR_IR_TX); gpio_put(PR_IR_TX,false); gpio_set_dir(PR_IR_TX,GPIO_OUT);
-    gpio_init(PR_IR_RX_EN); gpio_put(PR_IR_RX_EN,false); gpio_set_dir(PR_IR_RX_EN,GPIO_OUT);
-    gpio_init(PR_IR_RX); gpio_set_dir(PR_IR_RX,GPIO_IN); gpio_disable_pulls(PR_IR_RX);
+    /* Reserved receiver pins. Never drive or sample them. The pull-down
+     * keeps the original receiver's active-high power enable inactive. */
+    gpio_init(PR_UNUSED_IR_INPUT);gpio_set_dir(PR_UNUSED_IR_INPUT,GPIO_IN);
+    gpio_disable_pulls(PR_UNUSED_IR_INPUT);
+    gpio_set_function(PR_UNUSED_IR_INPUT,GPIO_FUNC_NULL);
+    gpio_set_input_enabled(PR_UNUSED_IR_INPUT,false);
+    gpio_init(PR_UNUSED_IR_ENABLE);gpio_set_dir(PR_UNUSED_IR_ENABLE,GPIO_IN);
+    gpio_pull_down(PR_UNUSED_IR_ENABLE);
+    gpio_set_function(PR_UNUSED_IR_ENABLE,GPIO_FUNC_NULL);
+    gpio_set_input_enabled(PR_UNUSED_IR_ENABLE,false);
 }
 
 /* Generate carrier in hardware, gate it through GPIO override.
@@ -50,24 +57,6 @@ static inline void ir_hw_gate(unsigned slice,bool mark) {
         gpio_set_outover(PR_IR_TX,GPIO_OVERRIDE_LOW);
         pwm_set_enabled(slice,false);
     }
-}
-/* Diagnostic marks only: GP24 remains powered, GPIO IRQs stay enabled.
- * Each mark is at most 800 us, one-third carrier duty; hardware PWM handles
- * individual pulses. Normal protocol TX intentionally remains separate. */
-static inline bool ir_hw_loop_mark(uint32_t carrier_hz,uint32_t mark_us){
-    if(carrier_hz<30000u||carrier_hz>60000u||!mark_us||mark_us>800u)return false;
-    uint32_t period=(clock_get_hz(clk_sys)+carrier_hz/2u)/carrier_hz;
-    if(period<3u||period>65536u)return false;
-    unsigned slice=pwm_gpio_to_slice_num(PR_IR_TX),channel=pwm_gpio_to_channel(PR_IR_TX);
-    gpio_put(PR_IR_TX,false);gpio_set_outover(PR_IR_TX,GPIO_OVERRIDE_LOW);
-    pwm_config cfg=pwm_get_default_config();
-    pwm_config_set_clkdiv(&cfg,1.0f);pwm_config_set_wrap(&cfg,(uint16_t)(period-1u));
-    pwm_init(slice,&cfg,false);pwm_set_chan_level(slice,channel,(uint16_t)(period/3u));
-    gpio_set_function(PR_IR_TX,GPIO_FUNC_PWM);
-    ir_hw_gate(slice,true);busy_wait_us_32(mark_us);ir_hw_gate(slice,false);
-    gpio_set_function(PR_IR_TX,GPIO_FUNC_SIO);gpio_put(PR_IR_TX,false);
-    gpio_set_outover(PR_IR_TX,GPIO_OVERRIDE_NORMAL);
-    return true;
 }
 static inline ir_status_t ir_hw_prepare(ir_hw_state_t *hw,const ir_code_t *code,bool repeat, bool *alternate,bool *repeat_wave,unsigned *toggle, uint32_t *sig,uint32_t *cadence) {
     if(!ir_wave_safe(code)) return IR_TX_ERROR;
@@ -114,7 +103,6 @@ static inline void ir_hw_finish(ir_hw_state_t *hw,uint32_t start,uint32_t cadenc
  * PIO resources. No fallback is attempted after asynchronous TX starts. */
 static inline ir_status_t ir_hw_legacy(ir_hw_state_t *hw,const ir_code_t *code,ir_status_t success,
         bool alternate,bool use_repeat,unsigned toggle_index,uint32_t signature,uint32_t cadence) {
-    gpio_put(PR_IR_RX_EN,false);
     gpio_put(PR_IR_TX,false);
     gpio_set_outover(PR_IR_TX,GPIO_OVERRIDE_LOW);
     unsigned slice=pwm_gpio_to_slice_num(PR_IR_TX);
@@ -203,10 +191,8 @@ static inline void ir_hw_service(ir_hw_state_t *hw){
     ir_hw_pio_stop(hw);
     hw->running=false;hw->failed=!done;hw->complete=hw->owner!=PR_IR_OWNER_NONE;
     if(done){
-        ++hw->async_frames;
         ir_hw_finish(hw,hw->start,hw->cadence,hw->signature,hw->toggle_commit,hw->toggle_index,hw->use_alt);
     }else{
-        ++hw->timeouts;
         /* No retry after uncertain optical output; enforce off-gap. */
         hw->last_tx=time_us_32();hw->tx_done=true;hw->paced=false;hw->last_signature=0;
         if(hw->toggle_commit)hw->toggle_valid[hw->toggle_index]=false;
@@ -235,12 +221,10 @@ static inline ir_status_t ir_hw_send_async(ir_hw_state_t *hw,const ir_code_t *co
     if(ready!=IR_REPLAY_SENT)return ready;
     unsigned n=0;uint32_t duration=0;
     if(!ir_hw_pio_init(hw)||!pr_ir_pio_encode(code,alternate,hw->words,&n,&duration)){
-        ++hw->fallback_frames;
         return ir_hw_legacy(hw,code,success,alternate,use_repeat,toggle_index,signature,cadence);
     }
     unsigned sm=(unsigned)hw->sm,dma=(unsigned)hw->dma,off=hw->offset;
     PIO p=hw->pio;
-    gpio_put(PR_IR_RX_EN,false);
     gpio_put(PR_IR_TX,false);gpio_set_outover(PR_IR_TX,GPIO_OVERRIDE_LOW);
     pio_sm_set_enabled(p,sm,false);
     pio_sm_config cfg=pio_get_default_sm_config();
@@ -252,7 +236,6 @@ static inline ir_status_t ir_hw_send_async(ir_hw_state_t *hw,const ir_code_t *co
     if(pio_sm_init(p,sm,off,&cfg)!=0||
        pio_sm_set_consecutive_pindirs(p,sm,PR_IR_TX,1,true)!=0){
         hw->available=false;gpio_set_outover(PR_IR_TX,GPIO_OVERRIDE_NORMAL);
-        ++hw->fallback_frames;
         return ir_hw_legacy(hw,code,success,alternate,use_repeat,toggle_index,signature,cadence);
     }
     pio_sm_set_pins_with_mask(p,sm,0u,1u<<PR_IR_TX);

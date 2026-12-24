@@ -1,16 +1,17 @@
-﻿# PicoRem Studio native Windows build. Run from any directory.
+# PicoRem Studio RC2 Rust evaluation. Run from any directory.
 [CmdletBinding()]
 param(
     [ValidateSet('Debug','Release')]
     [string]$Configuration = 'Release',
-    [switch]$Deploy
+    [switch]$Deploy,
+    [switch]$SkipTests
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $Root = $PSScriptRoot
 $Target = 'x86_64-pc-windows-msvc'
 $Toolchain = 'stable-x86_64-pc-windows-msvc'
-if ($env:OS -ne 'Windows_NT') { throw 'This deployment script targets Windows x64. Use cargo build --locked on Linux.' }
+if ($env:OS -ne 'Windows_NT') { throw 'This deployment script targets Windows x64. On Linux use cargo test --locked and cargo build --locked.' }
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'Rust is missing. Install rustup from https://rustup.rs/ using the MSVC toolchain; reopen PowerShell. Install Visual Studio Build Tools with Desktop development with C++ and Windows SDK.'
 }
@@ -20,7 +21,7 @@ function Invoke-Cargo {
 }
 # Cargo's archive writer creates and removes temporary files/directories.
 # Keep those operations out of Dropbox (and other sync roots). Isolate the
-# cache per checkout so multiple clones cannot collide.
+# cache per checkout so Eval copies or other versions cannot collide.
 $LocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
 if ([string]::IsNullOrWhiteSpace($LocalAppData)) { throw 'Local application data directory is unavailable.' }
 $Hasher = [System.Security.Cryptography.SHA256]::Create()
@@ -37,8 +38,11 @@ Push-Location $Root
 try {
     [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $BuildCache, 'Process')
     Write-Host "Local Cargo build cache: $BuildCache" -ForegroundColor Cyan
-    Write-Host 'PicoRem Studio — Windows x64' -ForegroundColor Magenta
+    Write-Host 'PicoRem Studio native evaluation — Windows x64' -ForegroundColor Magenta
     Invoke-Cargo '--version'
+    if (-not $SkipTests) {
+        Invoke-Cargo 'test' '--locked' '--target' $Target
+    }
     if ($Configuration -eq 'Release') {
         Invoke-Cargo 'build' '--locked' '--release' '--target' $Target
         $Profile = 'release'
@@ -57,15 +61,8 @@ try {
         $CliExe = Join-Path $BuildCache "$Target\$Profile\picorem-cli.exe"
         if (-not (Test-Path -LiteralPath $CliExe -PathType Leaf)) { throw "Expected console executable not found: $CliExe" }
         Copy-Item -LiteralPath $CliExe -Destination (Join-Path $Destination 'PicoRem-CLI.exe') -Force
-        foreach ($Item in @('assets','examples','README.md')) {
+        foreach ($Item in @('assets','docs','examples','README.md')) {
             Copy-Item -LiteralPath (Join-Path $Root $Item) -Destination $Destination -Recurse -Force
-        }
-        $RepoRoot = Split-Path -Parent $Root
-        foreach ($Item in @('LICENSE','third-party-licenses')) {
-            $Source = Join-Path $RepoRoot $Item
-            if (Test-Path -LiteralPath $Source) {
-                Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
-            }
         }
         New-Item -ItemType Directory -Path (Join-Path $Destination 'workspace') -Force | Out-Null
         Write-Host "Portable deployment: $Destination" -ForegroundColor Green

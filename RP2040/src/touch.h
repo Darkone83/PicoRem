@@ -6,8 +6,6 @@
 // initialized LCD. GP18 is never actively driven high.
 void touch_hw_prepare(void);
 bool touch_probe(void);
-void touch_scan(void);
-void touch_bus_report(void);
 /* Core 0 owns I2C0. Start and service never wait for bus bytes. */
 bool touch_poll_start(void);
 bool touch_poll_service(touch_sample_t *sample,touch_result_t *result);

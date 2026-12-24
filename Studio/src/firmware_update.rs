@@ -387,3 +387,345 @@ pub fn cancel_remote(ip: &str, code: &str) -> Result<Outcome> {
     }
     cancel(&mut |path, body| request(ip, path, body), code).map_err(|e| e.message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    fn image(n: usize) -> Vec<u8> {
+        let mut image = vec![0; n];
+        let mut crc = 0xffffffffu32;
+        for &b in &image[..252] {
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x80000000 != 0 { 0x04c11db7 } else { 0 };
+            }
+        }
+        image[252..256].copy_from_slice(&crc.to_le_bytes());
+        image[256..260].copy_from_slice(&0x20041000u32.to_le_bytes());
+        image[260..264].copy_from_slice(&0x10000109u32.to_le_bytes());
+        image[264..280].copy_from_slice(b"PICOREM-IMAGE-V1");
+        for (i, v) in [1u32, 1, 0x17f000, 0x481000].into_iter().enumerate() {
+            image[280 + 4 * i..284 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        image
+    }
+    fn stat(state: &str, processing: bool, received: usize, total: usize) -> Status {
+        Status {
+            ok: true,
+            state: state.into(),
+            processing,
+            received,
+            total,
+            error: String::new(),
+        }
+    }
+    fn queued(status: &Status) -> Status {
+        Status {
+            processing: true,
+            ..status.clone()
+        }
+    }
+
+    #[test]
+    fn package_validation_rejects_corruption_wrong_identity_and_bad_code() {
+        let img = image(2601);
+        let b = prepare(img.clone()).unwrap();
+        assert_eq!(b.len(), img.len() + 64);
+        assert_eq!(prepare(b.clone()).unwrap(), b);
+        let mut damaged = b.clone();
+        damaged[1024] ^= 1;
+        assert!(prepare(damaged).is_err());
+        let mut wrong = img.clone();
+        wrong[280] = 2;
+        assert!(prepare(wrong).is_err());
+        assert!(prepare(vec![0; 512]).is_err());
+        assert!(valid_code("a1b2C3D4"));
+        assert!(!valid_code("00000000"));
+        assert!(!valid_code("1234/567"));
+    }
+
+    #[test]
+    fn parse_accepted_busy_and_error_responses() {
+        let pending =
+            br#"{"ok":true,"state":"armed","processing":true,"received":0,"total":0,"error":""}"#;
+        assert!(parse_reply(202, pending).unwrap().processing);
+        let busy = br#"{"ok":false,"state":"receiving","processing":true,"received":0,"total":2048,"error":"update_busy"}"#;
+        assert!(parse_reply(409, busy).unwrap_err().retry);
+        assert!(!parse_reply(403, b"Invalid update code").unwrap_err().retry);
+        assert!(parse_reply(503, b"Application busy").unwrap_err().retry);
+        assert!(parse_reply(200, b"{}").is_err());
+        let fail = br#"{"ok":true,"state":"failed","processing":false,"received":0,"total":0,"error":"usb_power_lost"}"#;
+        assert_eq!(parse_reply(200, fail).unwrap().error, "usb_power_lost");
+    }
+
+    #[test]
+    fn native_http_post_accepts_fragmented_202_response() {
+        use std::{io::BufRead, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut r = BufReader::new(stream);
+            let mut header = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(r.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                header.push_str(&line);
+            }
+            assert!(header.starts_with("POST /api/update/begin/1234abcd HTTP/1.1\r\n"));
+            assert!(header.contains("Content-Type: application/octet-stream"));
+            assert!(header.contains("Content-Length: 64"));
+            let mut b = [0; 64];
+            r.read_exact(&mut b).unwrap();
+            assert_eq!(b, [42; 64]);
+            let body = br#"{"ok":true,"state":"armed","processing":true,"received":0,"total":0,"error":""}"#;
+            let stream = r.get_mut();
+            write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            for chunk in body.chunks(9) {
+                stream.write_all(chunk).unwrap();
+            }
+        });
+        let status = request_at(addr, "/api/update/begin/1234abcd", Some(&[42; 64])).unwrap();
+        assert!(status.processing);
+        t.join().unwrap();
+    }
+
+    struct Mock {
+        status: Status,
+        pending: Option<Status>,
+        bytes: Vec<u8>,
+        requests: Vec<String>,
+        lost: VecDeque<&'static str>,
+        polls: usize,
+    }
+
+    impl Mock {
+        fn new(resume: &[u8], n: usize) -> Self {
+            Self {
+                status: if resume.is_empty() {
+                    stat("armed", false, 0, 0)
+                } else {
+                    stat("receiving", false, resume.len(), n)
+                },
+                pending: None,
+                bytes: resume.to_vec(),
+                requests: vec![],
+                lost: VecDeque::new(),
+                polls: 0,
+            }
+        }
+        fn request(&mut self, path: &str, body: Option<&[u8]>, package: &[u8]) -> Attempt<Status> {
+            self.requests.push(path.into());
+            let n = package.len() - 64;
+            if path == "/api/update/status" {
+                assert!(body.is_none());
+                self.polls += 1;
+                if let Some(next) = self.pending.take() {
+                    let old = queued(&self.status);
+                    self.status = next; // only commit after returning the first busy status
+                    return Ok(old);
+                }
+                return Ok(self.status.clone());
+            }
+            if path == "/api/update/cancel/1234abcd" {
+                assert_eq!(body, Some(&[][..]));
+                self.pending = None;
+                self.bytes.clear();
+                self.status = stat("idle", false, 0, 0);
+                return Ok(self.status.clone());
+            }
+            if self.pending.is_some() {
+                return Err(Failure::retry("update_busy"));
+            }
+            let body = body.expect("POST bytes");
+            let op = if path == "/api/update/begin/1234abcd" {
+                assert_eq!(body, &package[..64]);
+                self.pending = Some(stat("receiving", false, self.bytes.len(), n));
+                "begin"
+            } else if let Some(offset) = path.strip_prefix("/api/update/chunk/1234abcd/") {
+                let offset: usize = offset.parse().unwrap();
+                assert_eq!(offset, self.status.received);
+                assert_eq!(body, &package[64 + offset..64 + offset + body.len()]);
+                assert!(body.len() <= CHUNK);
+                self.bytes.extend_from_slice(body);
+                self.pending = Some(stat("receiving", false, self.bytes.len(), n));
+                "chunk"
+            } else if path == "/api/update/finish/1234abcd" {
+                assert!(body.is_empty());
+                assert_eq!(self.bytes, &package[64..]);
+                self.pending = Some(stat("ready", false, n, n));
+                "finish"
+            } else {
+                panic!("Unexpected operation {path}");
+            };
+            if self.lost.front() == Some(&op) {
+                self.lost.pop_front();
+                return Err(Failure::retry("Simulated lost acknowledgement"));
+            }
+            Ok(queued(&self.status))
+        }
+    }
+
+    #[test]
+    fn async_commit_and_lost_ack_resume_from_confirmed_offset() {
+        let b = prepare(image(2601)).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut mock = Mock::new(&b[64..320], b.len() - 64); // a previously committed 256-byte block
+        mock.lost = VecDeque::from(["begin", "chunk", "finish"]);
+        let mut progress = vec![];
+        let result = transfer(
+            &mut |p, bytes| mock.request(p, bytes, &b),
+            "1234abcd",
+            &b,
+            &stop,
+            |p| progress.push(p),
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap(), Outcome::Ready);
+        assert_eq!(mock.status.state, "ready");
+        assert_eq!(mock.bytes, b[64..]);
+        assert_eq!(
+            mock.requests
+                .iter()
+                .filter(|p| p.contains("/begin/"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            mock.requests
+                .iter()
+                .filter(|p| p.contains("/chunk/"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            mock.requests
+                .iter()
+                .filter(|p| p.contains("/finish/"))
+                .count(),
+            1
+        );
+        assert!(mock.polls >= 8);
+        assert!(progress.iter().any(|p| p.received == 256));
+        assert_eq!(progress.last().unwrap().received, b.len() - 64);
+    }
+    #[test]
+    fn busy_wait_does_not_repost_or_send_next_chunk_early() {
+        let b = prepare(image(2048)).unwrap();
+        let mut mock = Mock::new(&[], b.len() - 64);
+        let mut first = true;
+        let result = transfer(
+            &mut |p, bytes| {
+                if first && p.contains("/begin/") {
+                    first = false;
+                    let _ = mock.request(p, bytes, &b)?;
+                    return Err(Failure::retry("update_busy"));
+                }
+                mock.request(p, bytes, &b)
+            },
+            "1234abcd",
+            &b,
+            &AtomicBool::new(false),
+            |_| {},
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap(), Outcome::Ready);
+        assert_eq!(mock.bytes, b[64..]);
+    }
+    #[test]
+    fn invalid_code_or_async_failure_stops_without_automatic_cancel() {
+        let b = prepare(image(1024)).unwrap();
+        let paths = RefCell::new(vec![]);
+        let result = transfer(
+            &mut |p, _| {
+                paths.borrow_mut().push(p.to_string());
+                Err(Failure::fatal("HTTP 403: Invalid update code"))
+            },
+            "1234abcd",
+            &b,
+            &AtomicBool::new(false),
+            |_| {},
+            &mut |_| {},
+        );
+        assert!(result.unwrap_err().message.contains("403"));
+        assert_eq!(paths.borrow().len(), 1);
+
+        let mut request = |p: &str, _: Option<&[u8]>| -> Attempt<Status> {
+            if p.contains("/begin/") {
+                return Ok(stat("armed", true, 0, 0));
+            }
+            assert_eq!(p, "/api/update/status");
+            let mut s = stat("failed", false, 0, 0);
+            s.error = "usb_power_lost".into();
+            Ok(s)
+        };
+        let e = transfer(
+            &mut request,
+            "1234abcd",
+            &b,
+            &AtomicBool::new(false),
+            |_| {},
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(e.message.contains("usb_power_lost"));
+    }
+    #[test]
+    fn inconsistent_commit_is_not_accepted_even_when_http_succeeds() {
+        let b = prepare(image(2048)).unwrap();
+        let result = transfer(
+            &mut |p, _| {
+                if p.contains("/begin/") {
+                    Ok(stat("receiving", false, 0, 2048))
+                } else if p.contains("/chunk/") {
+                    Ok(stat("receiving", false, 256, 2048))
+                } else {
+                    panic!("Must never finish a mismatched transfer")
+                }
+            },
+            "1234abcd",
+            &b,
+            &AtomicBool::new(false),
+            |_| {},
+            &mut |_| {},
+        );
+        assert!(result.unwrap_err().message.contains("Unexpected committed"));
+    }
+    #[test]
+    fn cancel_is_explicit_and_verified_after_current_request() {
+        let b = prepare(image(2500)).unwrap();
+        let mut mock = Mock::new(&[], b.len() - 64);
+        let stop = AtomicBool::new(false);
+        let outcome = transfer(
+            &mut |p, bytes| mock.request(p, bytes, &b),
+            "1234abcd",
+            &b,
+            &stop,
+            |p| {
+                if p.received >= 1024 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert_eq!(mock.status.state, "idle");
+        assert_eq!(mock.requests.last().unwrap(), "/api/update/cancel/1234abcd");
+        assert!(!mock.requests.iter().any(|p| p.contains("/finish/")));
+    }
+}

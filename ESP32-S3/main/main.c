@@ -40,6 +40,7 @@ void ble_store_config_init(void);
 #include "tcp_bridge.h"
 #include "net_esp_v1.h"
 #include "ble_v1.h"
+#include "hid_transaction_policy.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #define PRX_BLE_IDLE_OP 125u
@@ -99,7 +100,7 @@ static esp_netif_t *station;
 static atomic_int wifi_event_error,ble_event_error,ble_mode;
 static atomic_uint ble_reports;
 static uint8_t ble_addr_type;
-static uint32_t lease;
+static uint32_t lease,mqtt_safety_retry_at;
 static prb_tcp_t tcp=PRB_TCP_INIT;
 /* Requested service intent is RAM-only. Wifi itself retains its existing
  * ESP-IDF association/DHCP retry state machine. Losing the IP drops sockets,
@@ -114,9 +115,71 @@ static uint8_t peer_count;
 static portMUX_TYPE peer_mux=portMUX_INITIALIZER_UNLOCKED;
 static atomic_bool pairing,auth_window;
 static atomic_uint auth_action,auth_code,security_flags;
+/* Session intent belongs to the modem task; GAP reports completion/errors
+ * asynchronously. Only one connection and one bounded retry chain. */
+enum {BLE_SESSION_NONE,BLE_SESSION_CENTRAL,BLE_SESSION_HID};
+static atomic_uint ble_session;
+static atomic_bool ble_retryable,ble_secure_target;
+static pr_ble_retry_t ble_retry;
+static bool ble_retry_adv,ble_hid_target_valid,ble_require_bond,ble_hid_directed;
+static pr_hid_tx_t hid_tx;
+enum {HJ_IDLE,HJ_QUEUED,HJ_DONE};
+enum {HJ_WAIT,HJ_SENT,HJ_LINK,HJ_ERROR,HJ_CANCEL};
+static struct {uint16_t handle;uint32_t generation,deadline;uint8_t route[16];bool release;} hid_job;
+static struct ble_npl_event hid_job_event;
+static atomic_uint hid_job_state,hid_job_result;
+static atomic_bool hid_job_cancel;
+static uint8_t hid_conn_policy;
+static ble_addr_t ble_hid_target,ble_bond_cache[12];
+static int ble_bond_count;
+static portMUX_TYPE ble_identity_mux=portMUX_INITIALIZER_UNLOCKED;
+static void ble_target_clear(void){
+    portENTER_CRITICAL(&ble_identity_mux);ble_hid_target_valid=false;ble_bond_count=0;portEXIT_CRITICAL(&ble_identity_mux);
+}
+static void ble_target_set(const ble_addr_t *addr){
+    portENTER_CRITICAL(&ble_identity_mux);ble_hid_target=*addr;ble_hid_target_valid=true;portEXIT_CRITICAL(&ble_identity_mux);
+}
+static bool ble_target_get(ble_addr_t *addr){
+    portENTER_CRITICAL(&ble_identity_mux);bool valid=ble_hid_target_valid;*addr=ble_hid_target;portEXIT_CRITICAL(&ble_identity_mux);return valid;
+}
+static bool ble_target_accept(const ble_addr_t *addr){
+    ble_addr_t target;return !ble_target_get(&target)||pr_ble_identity_equal(addr->type,addr->val,target.type,target.val);
+}
+/* Cache identity addresses before GAP starts. No NVS enumeration from
+ * callbacks. NimBLE resolves private addresses using its persisted bonds. */
+static bool ble_known_bond(const ble_addr_t *addr){
+    bool found=false;portENTER_CRITICAL(&ble_identity_mux);
+    for(int i=0;i<ble_bond_count;++i)if(pr_ble_identity_equal(addr->type,addr->val,ble_bond_cache[i].type,ble_bond_cache[i].val)){found=true;break;}
+    portEXIT_CRITICAL(&ble_identity_mux);return found;
+}
+static int ble_cache_bonds(void){
+    ble_addr_t bonds[12];int count=0,rc=ble_store_util_bonded_peers(bonds,&count,12);
+    portENTER_CRITICAL(&ble_identity_mux);ble_bond_count=(!rc&&count>=0&&count<=12)?count:0;
+    memcpy(ble_bond_cache,bonds,(size_t)ble_bond_count*sizeof bonds[0]);portEXIT_CRITICAL(&ble_identity_mux);
+    return rc?rc:((count<0||count>12)?BLE_HS_EINVAL:0);
+}
+static void ble_cancel_retry(void){pr_ble_retry_reset(&ble_retry,PR_BLE_RETRY_NONE);ble_retry_adv=false;}
+static void ble_security_error(int rc){atomic_store(&ble_retryable,false);atomic_store(&ble_event_error,rc);atomic_store(&ble_mode,PRB_ERROR);}
+/* Known identities must restore encryption from a bond, not silently
+ * accept a fresh unbonded encrypted session under a saved profile. */
+static bool ble_restored_identity(const struct ble_gap_conn_desc *d){
+    if(atomic_load(&pairing))return true;
+    if(atomic_load(&ble_session)==BLE_SESSION_HID)
+        return d->sec_state.bonded&&ble_known_bond(&d->peer_id_addr)&&
+            ble_target_accept(&d->peer_id_addr);
+    if(atomic_load(&ble_secure_target))
+        return d->sec_state.bonded&&pr_ble_identity_equal(d->peer_id_addr.type,d->peer_id_addr.val,ble_target.type,ble_target.val);
+    return true;
+}
+static bool ble_hid_peer(uint16_t handle){
+    struct ble_gap_conn_desc desc;return atomic_load(&ble_session)==BLE_SESSION_HID&&
+        !ble_gap_conn_find(handle,&desc)&&desc.sec_state.encrypted;
+}
 
 static uint32_t now_ms(void){return (uint32_t)(esp_timer_get_time()/1000);}
 static uint8_t fail(int err){st.error=(uint32_t)err;return PRB_HW_ERROR;}
+
+#include "mqtt_transaction_runtime.h"
 
 /* The UART is XTAL-clocked; allow DFS but never automatic light sleep,
  * which could consume a valid frame outside the agreed wake handshake. */
@@ -136,7 +199,7 @@ static void modem_pm_request(bool boost){
     if(e==ESP_OK)cpu_lock_held=boost;
 }
 #else
-static void modem_pm_init(void){ESP_LOGW(TAG,"DFS disabled in sdkconfig; enable CONFIG_PM_ENABLE for v1.4");}
+static void modem_pm_init(void){ESP_LOGW(TAG,"DFS disabled in sdkconfig; enable CONFIG_PM_ENABLE for dynamic frequency scaling");}
 static void modem_pm_request(bool boost){(void)boost;}
 #endif
 static bool modem_radio_transition(void){
@@ -144,7 +207,7 @@ static bool modem_radio_transition(void){
         st.ble==PRB_SCANNING||st.ble==PRB_ADVERTISING||st.ble==PRB_CONNECTING;
 }
 static bool modem_socket_work(uint32_t now){
-    if(atomic_load(&dns_state)==1u)return true;
+    if(pr_mqtt_active()||atomic_load(&dns_state)==1u)return true;
     for(unsigned i=0;i<PR_TCP_CLIENTS;++i){
         const pr_tcp_client_t *c=&tcp.client[i];
         if(c->fd>=0&&(c->rx_n||c->tx_n||(uint32_t)(now-c->last)<500u))return true;
@@ -261,27 +324,50 @@ static int ble_event(struct ble_gap_event *ev,void *arg){
         unsigned count=atomic_load(&ble_reports);
         if(count<65535u)atomic_fetch_add(&ble_reports,1);
     }else if(ev->type==BLE_GAP_EVENT_DISC_COMPLETE){
-        atomic_store(&ble_mode,PRB_DONE);
+        if(atomic_load(&ble_mode)==PRB_SCANNING)atomic_store(&ble_mode,PRB_DONE);
     }else if(ev->type==BLE_GAP_EVENT_ADV_COMPLETE){
-        atomic_store(&ble_mode,PRB_DONE);
+        if(atomic_load(&ble_mode)==PRB_ADVERTISING&&atomic_load(&ble_handle)==UINT16_MAX)atomic_store(&ble_mode,PRB_DONE);
     }else if(ev->type==BLE_GAP_EVENT_CONNECT){
         if(!ev->connect.status){
             atomic_store(&ble_handle,ev->connect.conn_handle);
-            if(atomic_load(&pairing)){
+            uint16_t h=ev->connect.conn_handle;struct ble_gap_conn_desc desc;
+            bool hid=atomic_load(&ble_session)==BLE_SESSION_HID;
+            bool pair=atomic_load(&pairing);
+            bool secure=pair||hid||atomic_load(&ble_secure_target);
+            int rc=ble_gap_conn_find(h,&desc);
+            if(rc){ble_security_error(rc);return 0;}
+            /* A non-pairing HID advertisement admits only a saved identity;
+             * an automatic reconnect also matches the previous HID host. */
+            if(hid&&!pair&&(!ble_known_bond(&desc.peer_id_addr)||
+                !ble_target_accept(&desc.peer_id_addr))){
+                ble_security_error(BLE_HS_EINVAL);(void)ble_gap_terminate(h,BLE_ERR_REM_USER_CONN_TERM);return 0;
+            }
+            if(secure&&!desc.sec_state.encrypted){
                 atomic_store(&auth_window,true);atomic_store(&ble_mode,PRB_CONNECTING);
-                int rc=ble_gap_security_initiate(ev->connect.conn_handle);
-                if(rc){atomic_store(&ble_event_error,rc);atomic_store(&ble_mode,PRB_ERROR);}
-            }else atomic_store(&ble_mode,PRB_CONNECTED);
+                rc=ble_gap_security_initiate(h);
+                if(rc&&rc!=BLE_HS_EALREADY)ble_security_error(rc);
+            }else{
+                if(!ble_restored_identity(&desc)){ble_security_error(BLE_HS_EINVAL);return 0;}
+                atomic_store(&security_flags,(desc.sec_state.encrypted?1u:0u)|(desc.sec_state.authenticated?2u:0u)|(desc.sec_state.bonded?4u:0u));
+                atomic_store(&ble_mode,PRB_CONNECTED);
+            }
         }
-        else{atomic_store(&ble_event_error,ev->connect.status);atomic_store(&ble_mode,PRB_ERROR);}
+        else{atomic_store(&ble_retryable,!atomic_load(&pairing)&&atomic_load(&ble_session)!=BLE_SESSION_NONE);atomic_store(&ble_event_error,ev->connect.status);atomic_store(&ble_mode,PRB_ERROR);}
     }else if(ev->type==BLE_GAP_EVENT_ENC_CHANGE){
+        if(ev->enc_change.conn_handle!=atomic_load(&ble_handle))return 0;
         struct ble_gap_conn_desc desc;
         atomic_store(&auth_action,0);
         if(!ev->enc_change.status&&!ble_gap_conn_find(ev->enc_change.conn_handle,&desc)&&desc.sec_state.encrypted){
+            if(!ble_restored_identity(&desc)){ble_security_error(BLE_HS_EINVAL);return 0;}
             atomic_store(&security_flags,1u|(desc.sec_state.authenticated?2u:0u)|(desc.sec_state.bonded?4u:0u));
             atomic_store(&ble_mode,PRB_CONNECTED);
-        }else{atomic_store(&ble_event_error,ev->enc_change.status?ev->enc_change.status:ESP_FAIL);atomic_store(&ble_mode,PRB_ERROR);}
+        }else ble_security_error(ev->enc_change.status?ev->enc_change.status:ESP_FAIL);
     }else if(ev->type==BLE_GAP_EVENT_PASSKEY_ACTION){
+        if(ev->passkey.conn_handle!=atomic_load(&ble_handle))return 0;
+        /* A reconnect may encrypt with existing keys, but must never
+         * silently start a new authenticated pairing. */
+        if(!atomic_load(&pairing)){ble_security_error(BLE_HS_EINVAL);return 0;}
+        atomic_store(&auth_window,true);
         uint8_t action=ev->passkey.params.action;
         if(action==BLE_SM_IOACT_NUMCMP){atomic_store(&auth_code,ev->passkey.params.numcmp);atomic_store(&auth_action,1);}
         else if(action==BLE_SM_IOACT_INPUT){atomic_store(&auth_code,0);atomic_store(&auth_action,3);}
@@ -289,24 +375,29 @@ static int ble_event(struct ble_gap_event *ev,void *arg){
             uint32_t pin=esp_random()%1000000u;
             struct ble_sm_io io={.action=BLE_SM_IOACT_DISP,.passkey=pin};
             atomic_store(&auth_code,pin);atomic_store(&auth_action,2);
-            int rc=ble_sm_inject_io(ev->passkey.conn_handle,&io);if(rc)atomic_store(&ble_event_error,rc);
-        }else{atomic_store(&ble_event_error,ESP_ERR_NOT_SUPPORTED);}
+            int rc=ble_sm_inject_io(ev->passkey.conn_handle,&io);if(rc)ble_security_error(rc);
+        }else ble_security_error(ESP_ERR_NOT_SUPPORTED);
     }else if(ev->type==BLE_GAP_EVENT_REPEAT_PAIRING){
-        return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        /* A stale key requires explicit Forget on both peers. Do not
+         * auto-delete the saved bond or enter an authentication loop. */
+        ble_security_error(BLE_HS_EINVAL);return BLE_GAP_REPEAT_PAIRING_IGNORE;
     }else if(ev->type==BLE_GAP_EVENT_NOTIFY_RX){
         prx_ble_notify_rx(ev);
     }else if(ev->type==BLE_GAP_EVENT_SUBSCRIBE){
         prx_ble_subscribe(ev);
     }else if(ev->type==BLE_GAP_EVENT_DISCONNECT){
-        prx_ble_session_end();atomic_store(&auth_action,0);
+        if(ev->disconnect.conn.conn_handle!=atomic_load(&ble_handle))return 0;
+        bool was_connected=atomic_load(&ble_mode)==PRB_CONNECTED;
+        bool failed=atomic_load(&ble_mode)==PRB_ERROR;
+        prx_ble_session_end();atomic_store(&auth_action,0);atomic_store(&auth_window,false);
         atomic_store(&ble_handle,UINT16_MAX);
-        if(atomic_load(&ble_mode)==PRB_CONNECTED||(atomic_load(&security_flags)&1u))atomic_store(&ble_mode,PRB_DONE);
-        else{atomic_store(&ble_event_error,ev->disconnect.reason);atomic_store(&ble_mode,PRB_ERROR);}
+        if(was_connected)atomic_store(&ble_mode,PRB_DONE);
+        else if(!failed)ble_security_error(ev->disconnect.reason);
     }
     return 0;
 }
 static void ble_reset(int reason){
-    atomic_store(&ble_synced,false);
+    atomic_store(&ble_synced,false);atomic_store(&ble_retryable,false);
     atomic_store(&ble_event_error,reason);
     atomic_store(&ble_mode,PRB_ERROR);
 }
@@ -337,7 +428,9 @@ static esp_err_t ble_start(void){
     return ESP_OK;
 }
 static esp_err_t ble_off(void){
-    ble_pending=0;atomic_store(&auth_action,0);atomic_store(&auth_window,false);atomic_store(&pairing,false);
+    atomic_store(&hid_job_cancel,true);
+    ble_pending=0;ble_cancel_retry();atomic_store(&ble_retryable,false);
+    atomic_store(&auth_action,0);atomic_store(&auth_window,false);atomic_store(&pairing,false);
     if(ble_initialized){
         if(!ble_host_stopped){
             if(atomic_load(&ble_synced)){
@@ -345,7 +438,7 @@ static esp_err_t ble_off(void){
                 if(ble_gap_adv_active())(void)ble_gap_adv_stop();
                 if(st.ble==PRB_CONNECTING)(void)ble_gap_conn_cancel();
                 unsigned h=atomic_load(&ble_handle);
-                if(h!=UINT16_MAX)(void)ble_gap_terminate((uint16_t)h,BLE_ERR_REM_USER_CONN_TERM);
+                if(h!=UINT16_MAX){if(ble_hid_peer((uint16_t)h))prx_hid_release_all((uint16_t)h,now_ms());(void)ble_gap_terminate((uint16_t)h,BLE_ERR_REM_USER_CONN_TERM);}
             }
             int e=nimble_port_stop();if(e){st.ble=PRB_ERROR;return e;}
             ble_host_stopped=true;
@@ -353,8 +446,10 @@ static esp_err_t ble_off(void){
         esp_err_t e=nimble_port_deinit();if(e!=ESP_OK){st.ble=PRB_ERROR;return e;}
         ble_initialized=false;ble_host_stopped=false;
     }
+    atomic_store(&hid_job_state,HJ_IDLE);hid_conn_policy=0;
     prx_ble_session_end();atomic_store(&ble_synced,false);
-    atomic_store(&ble_mode,PRB_OFF);atomic_store(&ble_event_error,0);atomic_store(&ble_handle,UINT16_MAX);st.ble=PRB_OFF;
+    atomic_store(&ble_mode,PRB_OFF);atomic_store(&ble_event_error,0);atomic_store(&ble_handle,UINT16_MAX);
+    atomic_store(&ble_session,BLE_SESSION_NONE);atomic_store(&ble_secure_target,false);ble_target_clear();ble_hid_directed=false;st.ble=PRB_OFF;
     return ESP_OK;
 }
 static uint8_t ble_failed(int err){
@@ -364,14 +459,28 @@ static uint8_t ble_failed(int err){
 }
 static uint8_t ble_request(uint8_t op){
     if(ble_initialized&&(!atomic_load(&ble_synced)||st.ble!=PRB_ON||ble_pending))return PRB_BUSY;
+    /* The existing Pair PicoRem action advertises a useful HID accessory
+     * by default. Explicit PRX_HID_ENABLE=0 still selects generic GATT. */
+    if(op==PRB_BLE_PAIR_ADV&&!prx_hid_configured&&!prx_hid_enabled){
+        if(ble_initialized){ /* idle stack: restart to register HID service */
+            esp_err_t e=ble_off();if(e)return ble_failed(e);
+        }
+        prx_hid_enabled=true;
+    }
     esp_err_t e=ble_start();if(e!=ESP_OK)return ble_failed(e);
-    atomic_store(&pairing,op==PRB_BLE_PAIR||op==PRB_BLE_PAIR_ADV||(op==PRX_BLE_ADV_OP&&prx_adv_mode==2));atomic_store(&security_flags,0);atomic_store(&auth_action,0);
+    bool pair=op==PRB_BLE_PAIR||op==PRB_BLE_PAIR_ADV||(op==PRX_BLE_ADV_OP&&prx_adv_mode==2);
+    bool central=op==PRB_BLE_CONNECT||op==PRB_BLE_PAIR;
+    bool hid=prx_hid_enabled&&(op==PRB_BLE_PAIR_ADV||(op==PRX_BLE_ADV_OP&&prx_adv_mode!=0));
+    atomic_store(&ble_session,central?BLE_SESSION_CENTRAL:hid?BLE_SESSION_HID:BLE_SESSION_NONE);
+    ble_target_clear();ble_hid_directed=false;ble_require_bond=false;atomic_store(&ble_retryable,false);atomic_store(&ble_secure_target,false);
+    pr_ble_retry_reset(&ble_retry,central&&!pair?PR_BLE_RETRY_CENTRAL:PR_BLE_RETRY_NONE);ble_retry_adv=false;
+    atomic_store(&pairing,pair);atomic_store(&security_flags,0);atomic_store(&auth_action,0);
     ble_pending=op;st.ble=PRB_STARTING;ble_deadline=now_ms()+5000u;return PRB_OK;
 }
 static uint8_t ble_connect(const uint8_t *p,uint8_t len,uint8_t op){
     if(len!=7)return PRB_BAD_LENGTH;
     if(p[0]>1)return PRB_BAD_VALUE;
-    if(ble_initialized&&st.ble!=PRB_ON)return PRB_BUSY;
+    if(ble_initialized&&(!atomic_load(&ble_synced)||st.ble!=PRB_ON||ble_pending))return PRB_BUSY;
     ble_target.type=p[0];memcpy(ble_target.val,p+1,6);
     return ble_request(op);
 }
@@ -382,6 +491,13 @@ static uint8_t ble_write(const uint8_t *p,uint8_t len){
     if(rc){radio_led_event(&led,1,PRB_LED_ORANGE,3);return fail(rc);}
     ble_used=now_ms();return PRB_OK;
 }
+static bool ble_schedule_retry(uint32_t now){
+    if(pr_hid_tx_pending(&hid_tx)||st.power!=PRB_ACTIVE||!atomic_load(&ble_synced)||!pr_ble_retry_schedule(&ble_retry,now))return false;
+    ble_pending=0;atomic_store(&pairing,false);atomic_store(&auth_action,0);atomic_store(&security_flags,0);
+    atomic_store(&ble_mode,PRB_CONNECTING);st.ble=PRB_CONNECTING;
+    ble_deadline=ble_retry.due+15000u;
+    ESP_LOGI(TAG,"BLE reconnect %u/%u in %lu ms",ble_retry.attempts,PR_BLE_RETRY_MAX,(unsigned long)(ble_retry.due-now));return true;
+}
 static void ble_update(void){
     if(!ble_initialized)return;
     if(ble_host_stopped||st.ble==PRB_ERROR){
@@ -389,7 +505,15 @@ static void ble_update(void){
     }
     uint32_t now=now_ms();
     int err=atomic_exchange(&ble_event_error,0);
-    if(err){(void)ble_failed(err);return;}
+    if(err){
+        if(atomic_exchange(&ble_retryable,false)&&ble_schedule_retry(now))return;
+        (void)ble_failed(err);return;
+    }
+    if(ble_retry.pending){
+        if(!pr_ble_retry_take(&ble_retry,now))return;
+        ble_retry_adv=ble_retry.kind==PR_BLE_RETRY_HID;
+        ble_pending=ble_retry_adv?PRX_BLE_ADV_OP:PRB_BLE_CONNECT;
+    }
     if(ble_pending&&atomic_load(&ble_synced)){
         int rc;
         if(ble_pending==PRX_BLE_IDLE_OP){rc=0;atomic_store(&ble_mode,PRB_ON);ble_used=now;}
@@ -401,24 +525,48 @@ static void ble_update(void){
             ble_deadline=now+12000u;
             rc=ble_gap_disc(ble_addr_type,8000,&params,ble_event,NULL);
         }else if(ble_pending==PRB_BLE_CONNECT||ble_pending==PRB_BLE_PAIR){
+            rc=ble_cache_bonds();if(rc){(void)ble_failed(rc);return;}
+            bool known=ble_known_bond(&ble_target);
+            if(ble_require_bond&&!known){(void)ble_failed(BLE_HS_EINVAL);return;}
+            atomic_store(&ble_secure_target,known);
             atomic_store(&ble_mode,PRB_CONNECTING);
-            ble_deadline=now+(atomic_load(&pairing)?60000u:15000u);
-            rc=ble_gap_connect(ble_addr_type,&ble_target,12000,NULL,ble_event,NULL);
+            bool pair=atomic_load(&pairing);
+            /* Four bounded 8s connect attempts + backoff fit the existing
+             * 45s RP2040 route window absent a separate security exchange. */
+            ble_deadline=now+(pair?60000u:11000u);
+            rc=ble_gap_connect(ble_addr_type,&ble_target,pair?12000:8000,NULL,ble_event,NULL);
         }else{
-            bool custom=ble_pending==PRX_BLE_ADV_OP;
-            bool connectable=custom?prx_adv_mode!=0:atomic_load(&pairing);
-            uint16_t duration=custom?prx_adv_seconds:(atomic_load(&pairing)?60u:10u);
+            bool retry=ble_retry_adv;ble_retry_adv=false;
+            bool custom=ble_pending==PRX_BLE_ADV_OP&&!retry;
+            bool connectable=retry||(custom?prx_adv_mode!=0:atomic_load(&pairing));
+            ble_addr_t direct_peer={0};
+            bool targeted=atomic_load(&ble_session)==BLE_SESSION_HID&&ble_target_get(&direct_peer)&&!atomic_load(&pairing);
+            bool directed=targeted&&(retry?ble_retry.attempts==1u:ble_hid_directed);
+            uint16_t duration=retry?(directed?3u:4u):custom?prx_adv_seconds:(atomic_load(&pairing)?60u:10u);
+            if(atomic_load(&ble_session)==BLE_SESSION_HID){
+                rc=ble_cache_bonds();if(rc){(void)ble_failed(rc);return;}
+                if(targeted&&!ble_known_bond(&direct_peer)){
+                    if(pr_hid_tx_pending(&hid_tx))pr_hid_tx_finish(&hid_tx,PRX_HID_FAILED,PRX_HID_ERR_BOND);
+                    (void)ble_failed(BLE_HS_EINVAL);return;
+                }
+            }
             const char *name="PicoRem";
             ble_uuid16_t hid=BLE_UUID16_INIT(0x1812);
             struct ble_hs_adv_fields fields={.flags=BLE_HS_ADV_F_DISC_GEN|BLE_HS_ADV_F_BREDR_UNSUP,.name=(const uint8_t *)name,.name_len=7,.name_is_complete=1};
             if(prx_hid_enabled){fields.uuids16=&hid;fields.num_uuids16=1;fields.uuids16_is_complete=1;fields.appearance=0x03c1;fields.appearance_is_present=1;}
             struct ble_gap_adv_params params={.conn_mode=connectable?BLE_GAP_CONN_MODE_UND:BLE_GAP_CONN_MODE_NON,.disc_mode=BLE_GAP_DISC_MODE_GEN};
-            if(prx_adv_custom){rc=ble_gap_adv_set_data(prx_adv,prx_adv_n);if(!rc)rc=ble_gap_adv_rsp_set_data(prx_scan_rsp,prx_rsp_n);}
+            direct_peer.type&=1u;
+            if(directed){
+                /* Low-duty directed advertising allows a bounded multi-second
+                 * attempt; identity is still reverified after encryption. */
+                params.conn_mode=BLE_GAP_CONN_MODE_DIR;params.disc_mode=BLE_GAP_DISC_MODE_NON;
+                params.itvl_min=32;params.itvl_max=64;rc=0;
+            }else if(prx_adv_custom&&!retry&&!targeted){rc=ble_gap_adv_set_data(prx_adv,prx_adv_n);if(!rc)rc=ble_gap_adv_rsp_set_data(prx_scan_rsp,prx_rsp_n);}
             else{rc=ble_gap_adv_set_fields(&fields);if(!rc)rc=ble_gap_adv_rsp_set_data(prx_scan_rsp,0);}
             if(!rc){
                 atomic_store(&ble_mode,PRB_ADVERTISING);
                 ble_deadline=now+(uint32_t)duration*1000u+5000u;
-                rc=ble_gap_adv_start(ble_addr_type,NULL,(int32_t)duration*1000,&params,ble_event,NULL);
+                rc=ble_gap_adv_start(ble_addr_type,directed?&direct_peer:NULL,(int32_t)duration*1000,&params,ble_event,NULL);
             }
         }
         ble_pending=0;
@@ -426,25 +574,66 @@ static void ble_update(void){
     }
     if(atomic_exchange(&auth_window,false))ble_deadline=now+60000u;
     uint8_t old=st.ble;
-    st.ble=(uint8_t)atomic_load(&ble_mode);
+    uint8_t mode=(uint8_t)atomic_load(&ble_mode);
+    /* A callback may publish an error after this tick's exchange above.
+     * Preserve the native error and retry intent for the next tick. */
+    if(mode==PRB_ERROR)return;
+    st.ble=mode;
     st.peers=(uint16_t)atomic_load(&ble_reports);
-    if(st.ble==PRB_ERROR){(void)ble_failed(ESP_FAIL);return;}
     if(st.ble==PRB_DONE){
-        esp_err_t e=ble_off();if(e){(void)ble_failed(e);return;}st.ble=PRB_DONE;ESP_LOGI(TAG,"BLE discovery complete: %u reports, radio off",(unsigned)st.peers);
+        /* A lost connected link can be re-established while the host
+         * remains active. A scan or expired advertisement never retries. */
+        if((ble_retry.connected||(ble_retry.kind==PR_BLE_RETRY_HID&&ble_retry.attempts))&&ble_schedule_retry(now))return;
+        esp_err_t e=ble_off();if(e){(void)ble_failed(e);return;}st.ble=PRB_DONE;ESP_LOGI(TAG,"BLE session complete: %u reports, radio off",(unsigned)st.peers);
     }else if(st.ble==PRB_CONNECTED){
-        if(old!=PRB_CONNECTED){ble_used=now;radio_led_event(&led,1,PRB_LED_BLUE,2);}
-        else if(radio_idle(now,ble_used)){esp_err_t e=ble_off();if(e)(void)ble_failed(e);}
+        unsigned h=atomic_load(&ble_handle);
+        if(old!=PRB_CONNECTED){
+            ble_used=now;hid_conn_policy=0;st.error=0;radio_led_event(&led,1,PRB_LED_BLUE,2);
+            unsigned session=atomic_load(&ble_session);
+            if(session==BLE_SESSION_CENTRAL)ble_retry.kind=PR_BLE_RETRY_CENTRAL;
+            else if(session==BLE_SESSION_HID&&h!=UINT16_MAX){
+                struct ble_gap_conn_desc desc;
+                if(!ble_gap_conn_find((uint16_t)h,&desc)&&desc.sec_state.encrypted&&desc.sec_state.bonded){
+                    ble_target_set(&desc.peer_id_addr);ble_retry.kind=PR_BLE_RETRY_HID;
+                }
+            }
+            pr_ble_retry_connected(&ble_retry,now);atomic_store(&pairing,false);
+        }
+        /* Ask once per policy transition; the central may reject. Preserve
+         * negotiated parameters in that case, never restart the link. Only
+         * the new autonomous path opts in, not legacy GATT or HID sessions. */
+        ble_addr_t current_peer;
+        if(h!=UINT16_MAX&&ble_hid_peer((uint16_t)h)&&hid_tx.token&&ble_target_get(&current_peer)&&
+           pr_ble_identity_equal(hid_tx.route[0],hid_tx.route+1,current_peer.type,current_peer.val)){
+            uint8_t want=pr_hid_tx_pending(&hid_tx)||(uint32_t)(now-ble_used)<3000u?1u:2u;
+            if(want!=hid_conn_policy){
+                hid_conn_policy=want;
+                struct ble_gap_upd_params params={.itvl_min=want==1?12:36,.itvl_max=want==1?24:60,
+                   .latency=want==1?0:3,.supervision_timeout=400,.min_ce_len=0,.max_ce_len=0};
+                (void)ble_gap_update_params((uint16_t)h,&params);
+            }
+        }
+        if(h!=UINT16_MAX&&ble_hid_peer((uint16_t)h)&&!prx_hid_tick((uint16_t)h,now)){
+            ESP_LOGW(TAG,"HID release failed; disconnecting rather than retaining a held key");
+            (void)ble_failed(BLE_HS_EINVAL);return;
+        }
+        if(radio_idle(now,ble_used)){esp_err_t e=ble_off();if(e)(void)ble_failed(e);}
     }else if(st.ble==PRB_ON){if(radio_idle(now,ble_used)){esp_err_t e=ble_off();if(e)(void)ble_failed(e);}}
     else if(radio_due(now,ble_deadline))(void)ble_failed(ESP_ERR_TIMEOUT);
 }
 
+#include "hid_transaction_runtime.h"
 #include "ble_commands_v1.h"
 
 static uint8_t standby(void){
+    hid_tx_shutdown();
+    pr_mqtt_power_down(true);
+    if(pr_mqtt_active())return PRB_BUSY; /* wait for SDK worker cleanup before sleep */
     /* Never claim standby until every peripheral has actually stopped. */
     radio_led_reset(&led,now_ms());rgb_test_active=false;
     esp_err_t a=wifi_off(),b=ble_off(),c=rgb_ready?rgb_set(0):ESP_OK;
     if(a||b||c)return fail(a?a:b?b:c);
+    if(atomic_load(&mqtt_cleanup_unsafe))return fail(ESP_ERR_INVALID_STATE);
     st.power=PRB_STANDBY;modem_attached=false;modem_event_valid=false;
     return PRB_OK;
 }
@@ -453,6 +642,7 @@ static uint8_t standby(void){
  * Recovery remains available, but is less frequent once UART wake has
  * actually been followed by a valid HELLO. */
 static uint8_t prepare_sleep(void){
+    hid_tx_shutdown();
     if(!(st.caps&PRB_CAP_LIGHT_SLEEP))return PRB_UNSUPPORTED;
     uint8_t r=standby();if(r!=PRB_OK){st.last_wake=PRB_WAKE_REJECTED;prb_suspend_fail(&suspend_retry,now_ms());return r;}
     esp_err_t e=uart_set_wakeup_threshold(BR_UART,3);
@@ -536,13 +726,19 @@ static uint8_t command(const prb_frame_t *f){
         if(f->data[0]!=PRB_ACTIVE)return PRB_BAD_VALUE;
         st.power=PRB_ACTIVE;return PRB_OK;
     }
-    if(f->op==PRB_WIFI_OFF){esp_err_t e=wifi_off();return e?fail(e):PRB_OK;}
-    if(f->op==PRB_BLE_OFF){esp_err_t e=ble_off();return e?fail(e):PRB_OK;}
+    if(f->op==PRB_WIFI_OFF){pr_mqtt_power_down(false);esp_err_t e=wifi_off();return e?fail(e):PRB_OK;}
+    if(f->op==PRB_BLE_OFF){hid_tx_shutdown();esp_err_t e=ble_off();return e?fail(e):PRB_OK;}
     if(st.power!=PRB_ACTIVE)return PRB_ASLEEP;
+    if(pr_hid_tx_pending(&hid_tx)&&(f->op==PRB_BLE_SCAN||f->op==PRB_BLE_ADV||f->op==PRB_BLE_PAIR_ADV||
+       f->op==PRB_BLE_CONNECT||f->op==PRB_BLE_PAIR||f->op==PRB_BLE_WRITE||f->op==PRB_BLE_AUTH)){
+        if(!pr_hid_tx_prepare(&hid_tx))return PRB_BUSY;
+        bool started=hid_tx.phase!=HT_SELECT;hid_tx_shutdown();
+        if(started){esp_err_t e=ble_off();if(e)return fail(e);}
+    }
     switch(f->op){
-    case PRB_WIFI_SCAN:return wifi_scan();
+    case PRB_WIFI_SCAN:if(atomic_load(&mqtt_cleanup_unsafe))return fail(ESP_ERR_INVALID_STATE);return wifi_scan();
     case PRB_BLE_SCAN:case PRB_BLE_ADV:case PRB_BLE_PAIR_ADV:return ble_request(f->op);
-    case PRB_WIFI_CONNECT:return wifi_connect(f->data,f->len);
+    case PRB_WIFI_CONNECT:if(atomic_load(&mqtt_cleanup_unsafe))return fail(ESP_ERR_INVALID_STATE);return wifi_connect(f->data,f->len);
     case PRB_BLE_CONNECT:case PRB_BLE_PAIR:return ble_connect(f->data,f->len,f->op);
     case PRB_TCP_LISTEN:{
         if(f->len!=4)return PRB_BAD_LENGTH;
@@ -609,7 +805,7 @@ static uint8_t extension(const prb_frame_t *f,uint8_t *out,uint8_t *n){
     if(op==PRX_INFO){
         if(len)return PRB_BAD_LENGTH;
         out[0]=PRX_ABI_MAJOR;out[1]=PRX_ABI_MINOR;
-        prb_put32(out+2,PRX_F_TCP|PRX_F_UDP|PRX_F_MULTICAST|PRX_F_DNS|PRX_F_TLS|PRX_F_GATT_CLIENT|PRX_F_GATT_SERVER|PRX_F_HID|PRX_F_BONDS|PRX_F_BAUD|PRX_F_RAW_ADV|PRB_BULK_FEATURE|PRX_F_MODEM);
+        prb_put32(out+2,PRX_F_TCP|PRX_F_UDP|PRX_F_MULTICAST|PRX_F_DNS|PRX_F_TLS|PRX_F_GATT_CLIENT|PRX_F_GATT_SERVER|PRX_F_HID|PRX_F_BONDS|PRX_F_BAUD|PRX_F_RAW_ADV|PRB_BULK_FEATURE|PRX_F_MODEM|PRX_F_HID_TX|PRX_F_MQTT);
         out[6]=PRX_NET_SLOTS;out[7]=1;out[8]=PRX_GATT_SERVICES;out[9]=PRX_GATT_CHARS;
         prb_put16(out+10,PRX_NET_BLOCK);prb_put16(out+12,PRX_CA_MAX);prb_put32(out+14,bridge_baud);*n=18;return PRB_OK;
     }
@@ -622,6 +818,17 @@ static uint8_t extension(const prb_frame_t *f,uint8_t *out,uint8_t *n){
         prb_put32(out+32,bridge_baud);*n=36;return PRB_OK;
     }
     if(st.power!=PRB_ACTIVE)return PRB_ASLEEP;
+    if(op>=PRX_HID_TX_START&&op<=PRX_HID_BATTERY)return hid_tx_command(op,p,len,out,n,now);
+    if(op>=PRX_MQTT_BEGIN&&op<=PRX_MQTT_BROKER_CLEAR)return pr_mqtt_command(op,p,len,out,n,now);
+    if(pr_hid_tx_pending(&hid_tx)&&((op>=PRX_BLE_START&&op<=PRX_BLE_RECONNECT)||
+       op==PRX_MODEM_BLE_TARGET||op==PRX_MODEM_BLE_WRITE)){
+        if(op==PRX_BLE_DISCONNECT){hid_tx_shutdown();esp_err_t e=ble_off();return e?fail(e):PRB_OK;}
+        if(op!=PRX_BLE_LINK&&op!=PRX_BLE_EVENT&&op!=PRX_BLE_BONDS){
+            if(!pr_hid_tx_prepare(&hid_tx))return PRB_BUSY;
+            bool started=hid_tx.phase!=HT_SELECT;hid_tx_shutdown();
+            if(started){esp_err_t e=ble_off();if(e)return fail(e);}
+        }
+    }
     if(op==PRX_MODEM_ATTACH){
         if(len)return PRB_BAD_LENGTH;
         modem_attached=true;modem_event_valid=false;
@@ -683,6 +890,7 @@ static uint8_t extension(const prb_frame_t *f,uint8_t *out,uint8_t *n){
         *n=25;return PRB_OK;
     }
     if(op>=PRX_DNS_START&&op<=PRX_NET_OPTION){
+        if(op==PRX_TLS_CONNECT&&pr_mqtt_tls_active())return PRB_BUSY;
         if(st.wifi!=PRB_CONNECTED&&op!=PRX_DNS_RESULT&&!(op>=PRX_CA_BEGIN&&op<=PRX_CA_CLEAR))return PRB_BAD_VALUE;
         result=prx_net_command(op,p,len,out,n,now,&native);
         if(result==PRB_OK&&(op<PRX_CA_BEGIN||op==PRX_NET_OPTION))wifi_used=now;
@@ -723,7 +931,7 @@ static void modem_event_tick(uint32_t now){
     }
 }
 void app_main(void){
-    ESP_LOGI(TAG,"PicoRem Wireless Modem 1.4 startup");
+    ESP_LOGI(TAG,"PicoRem Wireless Modem 1.7 startup");
     modem_pm_init();
     radio_led_reset(&led,now_ms());
     esp_err_t e=rgb_init();
@@ -838,7 +1046,11 @@ void app_main(void){
             if(f.op!=PRB_STATUS&&f.op!=PRB_INFO&&f.op!=PRB_DETAIL&&f.op!=PRB_BLE_PEER&&f.op!=PRB_TCP_IO&&f.op!=PRB_EXT)ESP_LOGI(TAG,"op=%u seq=%u result=%u error=0x%08lx power=%u wifi=%u ble=%u rgb=%u",f.op,f.seq,result,(unsigned long)st.error,st.power,st.wifi,st.ble,st.rgb);
             if(f.op==PRB_WIFI_CONNECT||f.op==PRB_EXT){memset(&f,0,sizeof f);memset(parser.raw,0,sizeof parser.raw);}
         }
-        wifi_update();ble_update();modem_listener_tick(now_ms());prb_tcp_tick(&tcp,now_ms());prx_net_tick(now_ms());prx_baud_tick(now_ms());led_update();modem_event_tick(now_ms());
+        pr_mqtt_tick(now_ms());
+        if(atomic_load(&mqtt_cleanup_unsafe)&&wifi_initialized&&radio_due(now_ms(),mqtt_safety_retry_at)){
+            mqtt_safety_retry_at=now_ms()+1000u;(void)wifi_off();
+        }
+        wifi_update();ble_update();hid_tx_tick(now_ms());modem_listener_tick(now_ms());prb_tcp_tick(&tcp,now_ms());prx_net_tick(now_ms());prx_baud_tick(now_ms());led_update();modem_event_tick(now_ms());
         modem_pm_request(!sleep_armed&&modem_pm_work(now_ms()));
         if(!sleep_armed&&prb_suspend_due(&suspend_retry,now_ms())){
             /* A sleep rejection or failed shutdown is not a new 30/120s

@@ -52,6 +52,7 @@ static esp_err_t wifi_start(void){
     wifi_awake_set(false);return ESP_OK;
 }
 static esp_err_t wifi_off(void){
+    pr_mqtt_link_lost(); /* cancel MQTT on the old interface; never replay */
     modem_port=0;modem_listen_attempts=0;modem_listen_at=0;
     wifi_events_reset(false);wifi_ip_seen=false;wifi_awake=false;wifi_live_ip=0;wifi_transfer_seen=false;wifi_stabilizing=false;wifi_ps_attempt_at=0;wifi_ps_retry_ms=1000u;
     prb_tcp_stop(&tcp);prx_net_reset();
@@ -159,6 +160,7 @@ static void wifi_ready(uint32_t now,uint32_t ip,const wifi_ap_record_t *ap){
     ESP_LOGI(TAG,"Wi-Fi address ready: attempt=%u channel=%u RSSI=%d dBm",(unsigned)wifi_join.attempts,(unsigned)ap->primary,(int)ap->rssi);
 }
 static void wifi_link_recovery(uint32_t now){
+    pr_mqtt_link_lost(); /* even a rapid DHCP address change invalidates the job */
     /* Existing sockets belong to the previous interface/address. Preserve
        only the requested LAN listener, never an uncertain TCP write. */
     prb_tcp_stop(&tcp);prx_net_reset();wifi_live_ip=0;

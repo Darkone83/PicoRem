@@ -266,6 +266,8 @@ fn hex(s: &str) -> Result<Vec<u8>> {
 }
 pub fn encode(v: &Value) -> Result<(u16, Vec<u8>)> {
     let kind = v["kind"].as_str().unwrap_or("");
+    if kind == "mqtt" { return crate::mqtt::encode(v).map(|b| (crate::mqtt::ROUTE, b)); }
+    if kind == "hid" { return crate::ble_hid::encode(v).map(|b| (crate::ble_hid::ROUTE, b)); }
     if kind != "udp" && kind != "ble" {
         return crate::ir::encode(v).map(|b| (0, b));
     }

@@ -5,7 +5,7 @@
     "repo": "Lucaslhm/Flipper-IRDB",
     "branch": "main",
     "adapter": "flipper",
-    "license": "Repository declares CC0-1.0; check per-record provenance"
+    "license": "Repository declares CC0-1.0; per-record provenance review pending"
   },
   "irdb": {
     "key": "irdb",
@@ -13,7 +13,7 @@
     "repo": "probonopd/irdb",
     "branch": "master",
     "adapter": "csv",
-    "license": "IRDB custom license: https://github.com/probonopd/irdb/blob/master/LICENSE.md; check source terms before distributing data"
+    "license": "IRDB custom license: https://github.com/probonopd/irdb/blob/master/LICENSE.md; private evaluation, distribution review required"
   },
   "lirc": {
     "key": "lirc",
@@ -61,7 +61,7 @@
     "repo": "hifiremote/deviceupgrades",
     "branch": "main",
     "adapter": "jp1_online",
-    "license": "Community JP1 file-section mirror; no repository-wide redistribution license verified; check per-file permissions; do not redistribute without authorization"
+    "license": "Community JP1 file-section mirror; no repository-wide redistribution license verified; private evaluation only, review per-file rights"
   },
   "official": {
     "key": "official",
@@ -69,7 +69,7 @@
     "repo": "flipperdevices/IRDB",
     "branch": "dev",
     "adapter": "official",
-    "license": "Repository declares MIT; check per-record provenance"
+    "license": "Repository declares MIT; per-record provenance review pending"
   },
   "harmony": {
     "label": "Logitech Harmony IR archive",

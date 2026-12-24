@@ -907,3 +907,101 @@ pub fn probe_usb(port: &str) -> (bool, String) {
     }
     (ok, report)
 }
+
+#[cfg(test)]
+mod usb_tests {
+    use super::*;
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    struct TestUsb {
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        reply: VecDeque<u8>,
+        mode: u8,
+    }
+    impl Read for TestUsb {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = b.len().min(3).min(self.reply.len());
+            for v in &mut b[..n] {
+                *v = self.reply.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+    impl Write for TestUsb {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.writes.lock().unwrap().push(b.to_vec());
+            match self.mode {
+                1 => Ok(b.len() - 1),
+                2 => Err(io::Error::new(io::ErrorKind::TimedOut, "uncertain")),
+                _ => Ok(b.len()),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("USB must not flush");
+        }
+    }
+    fn mock(mode: u8) -> (Client, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut payload = vec![0, 0, 11, 22, 33];
+        let mut reply = frame(1, 42, &payload).unwrap();
+        reply[6] = 1;
+        let n = reply.len() - 4;
+        let crc = crc32fast::hash(&reply[..n]).to_le_bytes();
+        reply[n..].copy_from_slice(&crc);
+        payload.clear();
+        let client = Client {
+            ep: Endpoint::Usb("test".into()),
+            serial: Some(Box::new(TestUsb {
+                writes: writes.clone(),
+                reply: reply.into(),
+                mode,
+            })),
+            transport_details: "mock USB".into(),
+            usb_needs_verification: false,
+            id: 42,
+        };
+        (client, writes)
+    }
+    #[test]
+    fn usb_request_handles_fragmented_response() {
+        let (mut c, writes) = mock(0);
+        assert_eq!(c.request(1, &[]).unwrap(), [11, 22, 33]);
+        assert_eq!(*writes.lock().unwrap(), vec![frame(1, 42, &[]).unwrap()]);
+    }
+    #[test]
+    fn compatibility_rejects_invalid_info_and_never_permits_write() {
+        let (mut c, writes) = mock(0);
+        c.usb_needs_verification = true;
+        assert!(c.info().is_err());
+        assert!(c.request(6, &[]).is_err());
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        assert!(c.usb_needs_verification);
+    }
+    #[test]
+    fn usb_never_retries_partial_or_timed_out_write() {
+        for mode in [1, 2] {
+            let (mut c, writes) = mock(mode);
+            assert!(c.request(1, &[]).is_err());
+            assert_eq!(writes.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "protocol_parity_tests.rs"]
+mod parity_tests;
+
+#[cfg(test)]
+#[test]
+fn diagnostic_get_info_matches_python_reference() {
+    assert_eq!(
+        frame(1, 0x50524344, &[]).unwrap(),
+        [0x50, 0x52, 0x4d, 0x31, 0x01, 0x01, 0x00, 0x00,
+         0x44, 0x43, 0x52, 0x50, 0x00, 0x00, 0x00, 0x00,
+         0xf9, 0x33, 0x1b, 0xd5]
+    );
+}

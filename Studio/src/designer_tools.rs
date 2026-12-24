@@ -648,7 +648,7 @@ pub fn preset(p: &Project, page: usize, kind: u8) -> Result<(Project, Vec<String
             }
             w.repeat = w.gesture[..4]
                 .iter()
-                .all(|&a| a == 255 || info.routes[a as usize] != 3);
+                .all(|&a| a == 255 || !matches!(info.routes[a as usize],3 | crate::mqtt::ROUTE));
             if w.gesture.iter().any(|&a| a != 255) {
                 widgets.push(w);
             }
@@ -832,5 +832,282 @@ impl TouchContact {
             && inside
             && (x - self.start.0).abs() <= 14.
             && (y - self.start.1).abs() <= 14.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::*;
+    fn fixture(names: &[&str]) -> Project {
+        let records = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), 0, vec![i as u8 + 1]))
+            .collect::<Vec<_>>();
+        let mut p = Project::from_base(&make_base("Fixture", &records).unwrap()).unwrap();
+        p.pages = vec![
+            Page {
+                name: "Main".into(),
+                widgets: vec![],
+            },
+            Page {
+                name: "Other".into(),
+                widgets: vec![],
+            },
+        ];
+        p
+    }
+    fn button(x: u8, y: u8, a: u16) -> Widget {
+        let mut w = Widget::new(1, x, y);
+        w.w = 5;
+        w.h = 5;
+        w.action = a;
+        w.label = "Test".into();
+        w
+    }
+    #[test]
+    fn history_groups_drag_and_clears_redo_on_new_edit() {
+        let mut p = fixture(&["Power"]);
+        let original = p.clone();
+        let mut h = History::default();
+        h.enter(Some("a"), &p);
+        p.pages[0].widgets.push(button(0, 0, 0));
+        h.record(&p, false);
+        let inserted = p.clone();
+        p.pages[0].widgets[0].x = 1;
+        h.record(&p, true);
+        p.pages[0].widgets[0].x = 2;
+        h.record(&p, true);
+        h.record(&p, false);
+        assert!(h.undo(&mut p));
+        assert_eq!(p, inserted);
+        assert!(h.redo(&mut p));
+        assert_eq!(p.pages[0].widgets[0].x, 2);
+        assert!(h.undo(&mut p));
+        p.name = "Changed".into();
+        h.record(&p, false);
+        assert!(!h.can_redo());
+        assert!(h.undo(&mut p));
+        assert!(h.undo(&mut p));
+        assert_eq!(p, original);
+        p.name = "External".into();
+        h.enter(Some("a"), &p);
+        assert!(!h.can_undo());
+        h.enter(Some("b"), &p);
+        assert!(!h.can_undo());
+    }
+    #[test]
+    fn move_group_is_atomic_with_bounds_collision_and_relative_spacing() {
+        let mut p = fixture(&["Power"]);
+        p.pages[0].widgets = vec![button(0, 0, 0), button(5, 0, 0), button(15, 0, 0)];
+        let selected = [0, 1].into_iter().collect();
+        let original = selection(&p, 0, &selected).unwrap();
+        move_group(&mut p, 0, &original, 3, 5).unwrap();
+        assert_eq!((p.pages[0].widgets[0].x, p.pages[0].widgets[1].x), (3, 8));
+        let previous = p.clone();
+        assert!(move_group(&mut p, 0, &original, 15, 0).is_err());
+        assert_eq!(p, previous);
+        assert!(move_group(&mut p, 0, &original, -1, 0).is_err());
+        assert_eq!(p, previous);
+        assert!(move_group(&mut p, 0, &original, 0, 29).is_err());
+        assert_eq!(p, previous);
+        p.compile().unwrap();
+    }
+    #[test]
+    fn duplicate_preserves_spacing_and_refuses_full_page() {
+        let mut p = fixture(&["Power"]);
+        let a = button(0, 0, 0);
+        let b = button(5, 0, 0);
+        p.pages[0].widgets = vec![a.clone(), b.clone()];
+        let indices = insert_group(&mut p, 0, &[a, b]).unwrap();
+        assert_eq!(indices, [2, 3].into_iter().collect());
+        assert_eq!(p.pages[0].widgets[3].x - p.pages[0].widgets[2].x, 5);
+        p.compile().unwrap();
+        remove_group(&mut p, 0, &indices).unwrap();
+        assert_eq!(p.pages[0].widgets.len(), 2);
+        let blank = Widget::new(3, 0, 0);
+        p.pages[0].widgets = vec![blank.clone(); 32];
+        let old = p.clone();
+        assert!(insert_group(&mut p, 0, &[blank]).is_err());
+        assert_eq!(p, old);
+    }
+    #[test]
+    fn clipboard_pastes_same_binding_set_after_appending_page_but_rejects_changed_base() {
+        let mut p = fixture(&["Power"]);
+        p.pages[0].widgets = vec![button(0, 0, 0)];
+        let c = Clipboard::copy("one", &p, 0, &[0].into_iter().collect()).unwrap();
+        p.pages.push(Page {
+            name: "New".into(),
+            widgets: vec![],
+        });
+        c.paste("one", &mut p, 2).unwrap();
+        assert_eq!(p.pages[2].widgets[0].action, 0);
+        assert!(c.paste("other", &mut p, 1).is_err());
+        p.base[40] = 0;
+        assert!(c.paste("one", &mut p, 1).is_err());
+        assert!(p.pages[1].widgets.is_empty());
+    }
+    #[test]
+    fn template_rebinds_commands_pages_and_icons_without_copying_signal_payloads() {
+        let mut p = fixture(&["Power", "OK"]);
+        let icon = Icon {
+            name: "Solid".into(),
+            w: 16,
+            h: 16,
+            mask: false,
+            data: vec![1; 512],
+        };
+        p.icons.push(icon.clone());
+        let mut a = button(0, 0, 0);
+        a.icon = 0x8000;
+        let mut link = Widget::new(2, 5, 0);
+        link.w = 5;
+        link.h = 5;
+        link.action = 1;
+        link.label = "Other".into();
+        let mut pad = Widget::new(10, 0, 5);
+        pad.gesture[4] = 1;
+        p.pages[0].widgets = vec![a, link, pad];
+        p.compile().unwrap();
+        let template = Template::capture(&p, 0).unwrap();
+        let t = Template::decode(&serde_json::to_vec(&template).unwrap()).unwrap();
+        let mut target = fixture(&["OK", "Power"]);
+        target.icons.push(Icon {
+            data: vec![2; 512],
+            ..icon.clone()
+        });
+        target.pages.swap(0, 1);
+        let before = target.clone();
+        let r = t.apply(&target, 1).unwrap();
+        assert_eq!(r.base, before.base);
+        assert_eq!(r.pages[0], before.pages[0]);
+        assert_eq!(r.pages[1].widgets[0].action, 1);
+        assert_eq!(r.pages[1].widgets[0].icon, 0x8001);
+        assert_eq!(r.pages[1].widgets[1].action, 0);
+        assert_eq!(r.pages[1].widgets[2].gesture[4], 0);
+        assert_eq!(r.icons[1], icon);
+        r.compile().unwrap();
+    }
+    #[test]
+    fn template_rejects_missing_or_ambiguous_actions_without_touching_target() {
+        let mut p = fixture(&["Power"]);
+        p.pages[0].widgets.push(button(0, 0, 0));
+        let t = Template::capture(&p, 0).unwrap();
+        for names in [&["OK"][..], &["Power", "POWER"][..]] {
+            let target = fixture(names);
+            let old = target.clone();
+            assert!(t.apply(&target, 0).is_err());
+            assert_eq!(target, old);
+        }
+    }
+    #[test]
+    fn preset_uses_real_assignments_and_preserves_base() {
+        let p = fixture(&["Up", "Down", "OK"]);
+        let (next, missing) = preset(&p, 0, 2).unwrap();
+        assert_eq!(next.base, p.base);
+        assert_eq!(missing, vec!["Left", "Right"]);
+        assert_eq!(next.pages[0].widgets[0].gesture, [0, 1, 255, 255, 2, 255]);
+        next.compile().unwrap();
+        assert!(preset(&p, 0, 0).is_err());
+    }
+    #[test]
+    fn arrangement_is_atomic_and_grid_aligned() {
+        let mut p = fixture(&["A"]);
+        p.pages[0].widgets = vec![button(0, 0, 0), button(10, 1, 0), button(24, 3, 0)];
+        let ids = [0, 1, 2].into_iter().collect();
+        arrange(&mut p, 0, &ids, None, Arrange::Top).unwrap();
+        assert!(p.pages[0].widgets.iter().all(|w| w.y == 0));
+        arrange(&mut p, 0, &ids, None, Arrange::SpaceHorizontal).unwrap();
+        assert_eq!(
+            p.pages[0].widgets.iter().map(|w| w.x).collect::<Vec<_>>(),
+            vec![0, 12, 24]
+        );
+        let before = p.clone();
+        assert!(arrange(&mut p, 0, &ids, None, Arrange::Left).is_err());
+        assert_eq!(p, before);
+        p.pages[0].widgets[0].w = 9;
+        arrange(
+            &mut p,
+            0,
+            &[0, 1].into_iter().collect(),
+            Some(0),
+            Arrange::Width,
+        )
+        .unwrap();
+        assert_eq!(p.pages[0].widgets[1].w, 9);
+        let before = p.clone();
+        assert!(arrange(
+            &mut p,
+            0,
+            &[0, 2].into_iter().collect(),
+            Some(0),
+            Arrange::Width
+        )
+        .is_err());
+        assert_eq!(p, before);
+    }
+    #[test]
+    fn page_copy_and_reorder_preserve_link_identity_and_initial_page() {
+        let mut p = fixture(&["A"]);
+        let mut link = Widget::new(2, 0, 0);
+        link.action = 1;
+        p.pages[0].widgets.push(link.clone());
+        p.pages[1].widgets.push(link);
+        p.initial = 1;
+        let new = duplicate_page(&mut p, 1).unwrap();
+        assert_eq!(new, 2);
+        assert_eq!(p.pages[2].widgets[0].action, 2);
+        reorder_page(&mut p, 2, 0).unwrap();
+        assert_eq!(p.pages[0].widgets[0].action, 0);
+        assert_eq!(p.pages[1].name, "Main");
+        assert_eq!(p.pages[1].widgets[0].action, 2);
+        assert_eq!(p.initial, 2);
+        assert_eq!(p.pages[2].name, "Other");
+        p.compile().unwrap();
+    }
+    #[test]
+    fn r019_pad_capture_fast_flick_and_pending_steps() {
+        let mut w = Widget::new(10, 0, 0);
+        w.gesture = [0, 1, 2, 3, 4, 5];
+        w.repeat = true;
+        let mut c = TouchContact::new(w.clone(), 100., 100.);
+        // Cross the original bounds, retain the captured gesture, and drain at most two steps.
+        assert_eq!(c.update_ready(100., 10., 20, false, false), None);
+        assert_eq!(c.update(100., 10., 21, false), Some((0, false)));
+        assert_eq!(c.release(100., 10., 22, false), Some(0));
+        let mut c = TouchContact::new(w.clone(), 100., 100.);
+        assert_eq!(c.update(100., 180., 20, true), Some((1, false)));
+        // Definite reversal discards prior pending movement.
+        assert_eq!(c.update(100., 150., 21, true), Some((0, false)));
+        assert_eq!(c.release(100., 150., 22, true), None);
+        let c = TouchContact::new(w, 100., 100.);
+        assert_eq!(c.release(100., 130., 30, false), Some(1));
+    }
+    #[test]
+    fn touch_contact_matches_swipe_tap_long_repeat_and_cancel() {
+        let mut w = Widget::new(10, 0, 0);
+        w.gesture = [0, 1, 2, 3, 4, 5];
+        let c = TouchContact::new(w.clone(), 40., 40.);
+        assert_eq!(c.release(40., 40., 100, true), Some(4));
+        assert_eq!(c.release(40., 40., 500, true), Some(5));
+        assert_eq!(c.release(56., 56., 100, true), None);
+        assert_eq!(c.release(58., 40., 100, true), Some(3));
+        let mut c = TouchContact::new(w.clone(), 40., 40.);
+        c.update(80., 40., 100, false);
+        assert_eq!(c.release(40., 40., 150, true), None);
+        w.repeat = true;
+        let mut c = TouchContact::new(w, 40., 40.);
+        assert_eq!(c.update(56., 40., 50, true), Some((3, false)));
+        assert_eq!(c.update(75., 40., 100, true), None);
+        assert_eq!(c.update(80., 40., 110, true), Some((3, false)));
+        assert_eq!(c.release(80., 40., 120, true), None);
+        let mut w = button(0, 0, 0);
+        w.repeat = true;
+        let mut c = TouchContact::new(w, 1., 1.);
+        assert_eq!(c.update(1., 1., 229, true), None);
+        assert_eq!(c.update(1., 1., 230, true), Some((0, false)));
+        assert_eq!(c.update(1., 1., 310, true), Some((0, true)));
+        assert_eq!(c.release(1., 1., 311, true), None);
     }
 }

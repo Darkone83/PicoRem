@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 mod ui_skin;
+mod mqtt_ui;
 use picorem_studio::{
-    appearance, backup,
+    appearance, backup, ble_hid,
     catalog::{encode, Catalog},
     catalog_db, command_manager, designer_tools, device, discovery, firmware_update, hybrid_layout, interop,
     layout::{self, Page, Project, Widget, ICON_NAMES, KEYS, TYPES},
-    learned, maintenance, native_backup, profile_review,
+    learned, maintenance, mqtt, mqtt_bridge, native_backup, profile_review,
     protocol::{Client, Endpoint, Entry, Info, Power},
     recovery, simulation, sources, studio_tools, wireless,
     workspace::{self, Workspace},
@@ -213,8 +214,10 @@ enum Worker {
     Appearance(appearance::Appearance, Vec<appearance::Wall>),
     Wallpaper(Vec<u8>, String),
     Recovered(recovery::Recovery),
+    HidHosts(recovery::Recovery),
     AccessPoints(Vec<wireless::Ap>),
     BridgeReport(String),
+    MqttBrokers(Vec<mqtt::BrokerMeta>, String),
     Snapshot(backup::Snapshot, bool),
     LiveTest(String, String),
 }
@@ -260,6 +263,37 @@ struct HybridPreview {
     fill_missing: bool,
     result: Result<hybrid_layout::Plan>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryScope { All, Infrared, Bluetooth, Mqtt, Local }
+impl LibraryScope {
+    fn transport(self) -> discovery::Transport {
+        match self {
+            Self::Infrared => discovery::Transport::Infrared,
+            Self::Bluetooth => discovery::Transport::Bluetooth,
+            Self::Mqtt => discovery::Transport::Mqtt,
+            _ => discovery::Transport::Any,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryTool { Add, Bluetooth, HidMapping, Mqtt, MqttBrokers, Learned, Sources, Staging, Diagnostics, LocalModel }
+impl LibraryTool {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Add => "Add device",
+            Self::Bluetooth => "Add or recover BLE HID host",
+            Self::HidMapping => "Custom HID mappings",
+            Self::Mqtt => "MQTT device and command mappings",
+            Self::MqttBrokers => "MQTT broker configuration",
+            Self::Learned => "Learned IR library",
+            Self::Sources => "Catalog settings",
+            Self::Staging => "IR staging",
+            Self::Diagnostics => "Catalog diagnostics",
+            Self::LocalModel => "Manage local model",
+        }
+    }
+}
+
 struct Studio {
     project: Project,
     cat: Catalog,
@@ -357,6 +391,10 @@ struct Studio {
     db_count: usize,
     db_offset: usize,
     db_active: bool,
+    library_scope: LibraryScope,
+    library_tool: Option<LibraryTool>,
+    library_command_group: String,
+    library_expand_local: bool,
     db_category: String,
     db_source: String,
     db_collapse: bool,
@@ -430,6 +468,17 @@ struct Studio {
     update_progress_rx: Option<mpsc::Receiver<firmware_update::Progress>>,
     update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     update_message: String,
+    mqtt_ui: mqtt_ui::State,
+    hid_hosts: Vec<ble_hid::Host>,
+    hid_read_message: String,
+    hid_peer: String,
+    hid_type: u8,
+    hid_brand: String,
+    hid_model: String,
+    hid_preset: usize,
+    hid_selector: u8,
+    hid_hex: String,
+    hid_label: String,
     route_kind: u8,
     route_name: String,
     route_host: String,
@@ -583,6 +632,10 @@ impl Studio {
             db_count: usize::MAX,
             db_offset: 0,
             db_active: dir.join("catalog.sqlite3").exists(),
+            library_scope: LibraryScope::All,
+            library_tool: None,
+            library_command_group: String::new(),
+            library_expand_local: false,
             db_category: String::new(),
             db_source: String::new(),
             db_collapse: true,
@@ -656,6 +709,17 @@ impl Studio {
             update_progress_rx: None,
             update_cancel: None,
             update_message: String::new(),
+            mqtt_ui: mqtt_ui::State::default(),
+            hid_hosts: vec![],
+            hid_read_message: String::new(),
+            hid_peer: String::new(),
+            hid_type: 0,
+            hid_brand: "Generic".into(),
+            hid_model: "BLE HID host".into(),
+            hid_preset: 0,
+            hid_selector: 0,
+            hid_hex: String::new(),
+            hid_label: String::new(),
             route_kind: 0,
             route_name: String::new(),
             route_host: String::new(),
@@ -898,7 +962,14 @@ impl Studio {
                                 }
                             }
                         }
+                        Ok(Worker::HidHosts(report)) => {
+                            self.hid_hosts = ble_hid::hosts(report.records.iter().filter_map(|r| r.project.as_ref()));
+                            let failed = report.records.iter().filter(|r| r.project.is_none()).count();
+                            self.hid_read_message = format!("{} host identities from installed profiles · {} unreadable profiles", self.hid_hosts.len(), failed);
+                            self.status = self.hid_read_message.clone();
+                        }
                         Ok(Worker::Recovered(report)) => {
+                            self.hid_hosts = ble_hid::hosts(report.records.iter().filter_map(|r| r.project.as_ref()));
                             self.entries = report.directory.entries.clone();
                             if let Some(snapshot) = &mut self.remote {
                                 snapshot.directory = Some(report.directory.clone());
@@ -921,6 +992,10 @@ impl Studio {
                             self.status = self.recover_message.clone();
                             self.recovered = Some(report);
                             self.tab = 6;
+                        }
+                        Ok(Worker::MqttBrokers(rows, message)) => {
+                            self.mqtt_ui.update_brokers(rows);
+                            self.status = message;
                         }
                         Ok(Worker::BridgeReport(report)) => {
                             self.bridge_report = report;
@@ -996,7 +1071,7 @@ impl Studio {
             self.staging.models.len(),
             self.staging.command_count()
         );
-        egui::CollapsingHeader::new(label).show(ui, |ui| {
+        egui::CollapsingHeader::new(label).default_open(true).show(ui, |ui| {
             ui.label("PC-only staging for Python Studio. These JSON records are not firmware packages; no remote changes are made.");
             if let Some(e) = &self.staging_error {
                 ui.colored_label(Color32::LIGHT_RED, format!("Staging file invalid: {e}. Original retained at {}. Repair or move it, then restart Studio.",state_dir().join("ir-staging.json").display()));
@@ -1073,7 +1148,8 @@ impl Studio {
             if let Some(n) = self.report(r) {
                 let result = self.save_catalog();
                 if self.report(result).is_some() {
-                    self.db_active = false;
+                    self.set_library_scope(LibraryScope::Local);
+                    self.library_tool = None;
                     self.query.clear();
                     self.db_brand.clear();
                     self.db_category.clear();
@@ -1925,7 +2001,7 @@ impl Studio {
             ui.label(format!("{} / 128 commands · {} without direct or sequence references (including identical aliases)",cmds.len(),dead.len()));
             egui::ScrollArea::vertical().id_salt("command-manager-list").max_height(200.).show(ui,|ui|{
                 for (n,c) in cmds.iter().enumerate(){
-                    let k=match c.kind{0=>"IR",1=>"UDP",2=>"BLE",_=>"Sequence"};
+                    let k=match c.kind{0=>"IR",1=>"UDP",2=>"BLE GATT",3=>"Sequence",4=>"BLE HID",5=>"MQTT",_=>"Unknown"};
                     let label=format!("{} · {k} · {} uses{}",c.name,c.references.len(),if c.valid{""}else{" · Unsupported"});
                     if ui.selectable_label(n==self.command_index,label).clicked(){
                         self.command_index=n;self.command_name=c.name.clone();self.command_confirm=false;
@@ -1944,7 +2020,7 @@ impl Studio {
                     let r=command_manager::rename(&mut p,idx,&self.command_name).and_then(|_|self.apply_command_change(p,"Command renamed; widget labels retained.".into()));
                     self.report(r);
                 }
-                if ui.add_enabled(cmd.kind<=2,egui::Button::new("Inspect signal")).clicked(){
+                if ui.add_enabled(cmd.kind!=3,egui::Button::new("Inspect signal")).clicked(){
                     let r=interop::recover_command(&cmd.name,"profile-signal",cmd.kind,&cmd.payload);
                     if let Some(v)=self.report(r){self.record_details=Some(v);}
                 }
@@ -2021,7 +2097,7 @@ impl Studio {
         Ok(())
     }
     fn learned_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(format!("Learned IR library · {} records",self.ws.learned.len())).show(ui,|ui|{
+        egui::CollapsingHeader::new(format!("Learned IR library · {} records",self.ws.learned.len())).default_open(true).show(ui,|ui|{
             ui.label("Manage imported captures and recorded codes locally. PicoRem hardware capture is a separate firmware function.");
             ui.horizontal_wrapped(|ui|{
                 if ui.button("Import capture / Pronto file…").clicked(){
@@ -2065,7 +2141,7 @@ impl Studio {
                             let model=learned::record_models(&learned::Store::from([(id.clone(),e.clone())])).remove(0);
                             let existing=self.cat.models.iter().position(|m|m.source==model.source&&m.path==model.path&&m.commands==model.commands);
                             let n=if let Some(n)=existing{n}else{self.cat.models.push(model);self.cat.models.len()-1};
-                            self.select_model(n);self.db_active=false;self.live_index=0;self.live_dialog=true;
+                            self.set_library_scope(LibraryScope::Local);self.library_tool=None;self.select_model(n);self.live_index=0;self.live_dialog=true;
                         }
                         if ui.add_enabled(self.ws.selected.is_some()&&encode(&e.record).is_ok(),egui::Button::new("Add to current profile")).clicked(){
                             let mut p=self.project.clone();let r=encode(&e.record).and_then(|(k,b)|workspace::append_command(&mut p,e.record["name"].as_str().unwrap_or("Learned"),k,&b)).and_then(|_|self.apply_command_change(p,"Learned signal added; assign it in Remote Designer.".into()));
@@ -2098,7 +2174,7 @@ impl Studio {
         if let Some(e) = &self.catalog_error {
             ui.colored_label(Color32::LIGHT_RED,format!("Original local catalog could not be read: {e}. Use native restore or repair the file."));
         }
-        egui::CollapsingHeader::new("Manage selected local model").show(ui,|ui|{
+        egui::CollapsingHeader::new("Manage selected local model").default_open(true).show(ui,|ui|{
             ui.label("Removes the opened/imported copy only. Searchable source databases, staged models, learned records and configured profiles remain unchanged.");
             if let Some(idx)=self.model{
                 if let Some(m)=self.cat.models.get(idx){
@@ -2269,7 +2345,7 @@ impl Studio {
                 ui.selectable_value(
                     &mut self.restore_domain,
                     native_backup::Domain::Ir,
-                    "IR data only",
+                    "Device library & IR data",
                 );
             });
             ui.horizontal_wrapped(|ui| {
@@ -2713,7 +2789,7 @@ impl Studio {
                     let b=images.clone();self.run(move|c|{let(d,r)=device::review(c,&b)?;Ok(Worker::Reviewed(d,r,b))});
                 }
                 if ui.button("Validate without writing").clicked(){
-                    let b=images.clone();self.run(move|c|{let mut reports=Vec::new();for image in &b{reports.push(c.transfer(image,false)?);}Ok(Worker::Message(reports.join(" · ")))});
+                    let b=images.clone();self.run(move|c|{let mut reports=Vec::new();for image in &b{device::check_route_support(image,c.info()?.caps)?;reports.push(c.transfer(image,false)?);}Ok(Worker::Message(reports.join(" · ")))});
                 }
             });
             let valid=self.reviewed.as_ref().is_some_and(|(_,_,b)|*b==images);
@@ -2762,6 +2838,173 @@ impl Studio {
             ui.label("Communicating with PicoRem. Keep the remote connected.");
         }
     }
+    fn hid_host_fields(&mut self, ui: &mut egui::Ui, salt: &'static str) {
+        let local = ble_hid::hosts(std::iter::once(&self.project)
+            .chain(self.ws.contexts.iter().map(|c| &c.project)));
+        let mut hosts = self.hid_hosts.clone();
+        for h in local {
+            if !hosts.iter().any(|x| x.key() == h.key()) { hosts.push(h); }
+        }
+        for m in &self.cat.models {
+            if m.source != ble_hid::SOURCE { continue; }
+            if let (Some(peer), Some(ty)) = (m.original["peer"].as_str(), m.original["address_type"].as_u64()) {
+                if ty <= 3 {
+                    if let Ok(h) = ble_hid::Host::new(peer, ty as u8, &m.model) {
+                        if !hosts.iter().any(|x| x.key() == h.key()) { hosts.push(h); }
+                    }
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Known host");
+            egui::ComboBox::from_id_salt((salt, "host"))
+                .selected_text(if self.hid_peer.is_empty() { "Choose or enter below" } else { &self.hid_peer })
+                .show_ui(ui, |ui| {
+                    for h in hosts {
+                        let label = format!("{} · {} · {}", h.name, h.peer, ble_hid::ADDRESS_TYPES[h.address_type as usize]);
+                        if ui.selectable_label(self.hid_peer == h.peer && self.hid_type == h.address_type, label).clicked() {
+                            self.hid_peer = h.peer;
+                            self.hid_type = h.address_type;
+                            self.hid_model = h.name;
+                        }
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Saved identity address");
+            ui.add(egui::TextEdit::singleline(&mut self.hid_peer).hint_text("AA:BB:CC:DD:EE:FF").desired_width(160.));
+            egui::ComboBox::from_id_salt((salt, "type"))
+                .selected_text(ble_hid::ADDRESS_TYPES[self.hid_type as usize])
+                .show_ui(ui, |ui| {
+                    for (n, label) in ble_hid::ADDRESS_TYPES.iter().enumerate() {
+                        ui.selectable_value(&mut self.hid_type, n as u8, *label);
+                    }
+                });
+        });
+    }
+    fn open_hid_catalog(&mut self, index: usize) {
+        self.set_library_scope(LibraryScope::Bluetooth);
+        self.query.clear();
+        self.db_category.clear();
+        self.db_brand.clear();
+        self.db_source.clear();
+        if self.db_active { self.refresh_db(); }
+        // Select the saved host immediately. A background indexed search
+        // never replaces this selection; only an explicit code-set click can.
+        self.select_model(index);
+        self.library_tool = None;
+    }
+    fn hid_catalog_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("BLE HID devices").default_open(true).show(ui, |ui| {
+            ui.label("Pair on PicoRem first, then use Create HID remote on the remote. Recover its identity here, or enter a known saved identity manually.");
+            ui.weak("Profiles reveal stored host addresses, not live pairing or connection state. Generic HID support depends on the host.");
+            ui.horizontal_wrapped(|ui| {
+                let endpoint_ready = if self.wifi { !self.ip.is_empty() && !self.key.is_empty() } else { !self.port.is_empty() };
+                if ui.add_enabled(endpoint_ready && self.worker.is_none(), egui::Button::new("Read HID hosts from PicoRem")).clicked() {
+                    self.hid_hosts.clear();
+                    self.hid_read_message = "Read requested; see connection status below.".into();
+                    self.run(|c| recovery::read(c, None).map(Worker::HidHosts));
+                }
+                ui.label(&self.hid_read_message);
+                let count = self.cat.models.iter().filter(|m| m.source == ble_hid::SOURCE).count();
+                if ui.add_enabled(count > 0 && self.catalog_backup_idle(), egui::Button::new(format!("Browse HID catalog ({count})"))).clicked() {
+                    if let Some(i) = self.cat.models.iter().position(|m| m.source == ble_hid::SOURCE) {
+                        self.open_hid_catalog(i);
+                    }
+                }
+            });
+            self.hid_host_fields(ui, "catalog-hid");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Manufacturer");
+                ui.text_edit_singleline(&mut self.hid_brand);
+                ui.label("Model");
+                ui.text_edit_singleline(&mut self.hid_model);
+            });
+            let host = ble_hid::Host::new(&self.hid_peer, self.hid_type, &self.hid_model);
+            let ready = self.catalog_backup_idle() && self.catalog_error.is_none() && self.restore_error.is_none();
+            if ui.add_enabled(ready && host.is_ok(), egui::Button::new("Save / open HID device")).clicked() {
+                let result = host.and_then(|h| {
+                    if let Some(i) = self.cat.models.iter().position(|m| m.source == ble_hid::SOURCE && m.path == h.path()) {
+                        return Ok(i);
+                    }
+                    let model = ble_hid::model(&h, &self.hid_brand, &self.hid_model)?;
+                    let mut models = self.cat.models.clone();
+                    let index = models.len();
+                    models.push(model);
+                    self.commit_catalog(models)?;
+                    Ok(index)
+                });
+                if let Some(i) = self.report(result) {
+                    self.open_hid_catalog(i);
+                    self.status = "HID catalog ready. Select commands, preview a new profile, or add checked commands to the current profile.".into();
+                }
+            }
+        });
+    }
+    fn hid_command_editor(&mut self, ui: &mut egui::Ui) {
+        self.hid_host_fields(ui, "editor-hid");
+        ui.label("HID mapping");
+        egui::ComboBox::from_id_salt("hid-report-preset")
+            .selected_text(ble_hid::PRESETS.get(self.hid_preset).map(|p| p.0).unwrap_or("Custom report"))
+            .show_ui(ui, |ui| {
+                for (n, &(name, selector, usage)) in ble_hid::PRESETS.iter().enumerate() {
+                    ui.selectable_value(&mut self.hid_preset, n, format!("{name} · {} 0x{usage:04X}", if selector == 0 { "Keyboard" } else { "Consumer" }));
+                }
+                ui.selectable_value(&mut self.hid_preset, ble_hid::PRESETS.len(), "Custom report");
+            });
+        let custom = self.hid_preset == ble_hid::PRESETS.len();
+        if custom {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.hid_selector, 0, "Keyboard (8 bytes)");
+                ui.selectable_value(&mut self.hid_selector, 1, "Consumer (2 bytes LE)");
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.hid_hex).hint_text(if self.hid_selector == 0 { "0000520000000000" } else { "CD00" }));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Custom command label (optional for preset)");
+            ui.text_edit_singleline(&mut self.hid_label);
+        });
+        let host = ble_hid::Host::new(&self.hid_peer, self.hid_type, &self.hid_model);
+        let command = host.as_ref().map_err(|e| e.clone()).and_then(|h| {
+            let mut v = if custom {
+                serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"name":self.hid_label.trim(),
+                    "kind":"hid","peer":h.peer,"address_type":h.address_type,"report_id":self.hid_selector,"data_hex":self.hid_hex})
+            } else { ble_hid::preset(h, self.hid_preset)? };
+            if !self.hid_label.trim().is_empty() { v["name"] = serde_json::json!(self.hid_label.trim()); }
+            interop::validate_command(&v)?;
+            Ok(v)
+        });
+        if let Err(e) = &command { ui.weak(e); }
+        let ready = command.is_ok() && self.ws.selected.is_some() && self.readable_local();
+        if ui.add_enabled(ready, egui::Button::new("Add HID mapping to current profile")).clicked() {
+            let result = command.clone().and_then(|v| {
+                let (kind, b) = encode(&v)?;
+                let mut project = self.project.clone();
+                workspace::append_command(&mut project, v["name"].as_str().unwrap_or("HID command"), kind, &b)?;
+                self.apply_command_change(project, "HID command added. Assign it manually or select Suggest layout.".into())
+            });
+            self.report(result);
+        }
+        let existing = host.ok().and_then(|h| self.cat.models.iter().position(|m| m.source == ble_hid::SOURCE && m.path == h.path()));
+        if ui.add_enabled(command.is_ok() && existing.is_some() && self.catalog_backup_idle(), egui::Button::new("Save mapping to known host catalog")).clicked() {
+            if let (Some(index), Ok(mut v)) = (existing, command) {
+                let result = (|| {
+                    let mut next = self.cat.models.clone();
+                    let bytes = encode(&v)?;
+                    if !next[index].commands.iter().any(|c| encode(c).ok() == Some(bytes.clone()) && c["name"] == v["name"]) {
+                        v["id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+                        if next[index].commands.len() >= 4096 { return Err("Host catalog has 4096 mappings; remove unused mappings before adding more".into()); }
+                        next[index].commands.push(v);
+                        self.commit_catalog(next)?;
+                    }
+                    if self.model == Some(index) { self.select_model(index); }
+                    Ok(())
+                })();
+                if self.report(result).is_some() { self.status = "HID mapping saved in native catalog.".into(); }
+            }
+        }
+        ui.weak("Pair and test HID on PicoRem after Review & Sync. Direct HID transmission is not exposed through Studio's USB/Wi-Fi management interface.");
+    }
     fn wireless_editor(&mut self, ui: &mut egui::Ui, diagnostics: bool) {
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -2771,7 +3014,18 @@ impl Studio {
             changed |= ui
                 .selectable_value(&mut self.route_kind, 1, "Bluetooth LE / GATT")
                 .changed();
+            changed |= ui.selectable_value(&mut self.route_kind, 2, "Bluetooth LE / HID").changed();
+            changed |= ui.selectable_value(&mut self.route_kind, 3, "MQTT").changed();
         });
+        if changed { self.route_confirm = false; self.mqtt_ui.reset_test_approval(); }
+        if self.route_kind == 3 {
+            self.mqtt_mapping_ui(ui);
+            return;
+        }
+        if self.route_kind == 2 {
+            self.hid_command_editor(ui);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Command name");
             changed |= ui.text_edit_singleline(&mut self.route_name).changed();
@@ -2867,6 +3121,15 @@ impl Studio {
         }
     }
     fn advanced(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(ui_skin::button(ui, "settings", "Catalog diagnostics…")).clicked() {
+                self.tab=4;self.library_tool=Some(LibraryTool::Diagnostics);
+            }
+            if ui.add(ui_skin::button(ui, "folder", "IR staging…")).clicked() {
+                self.tab=4;self.library_tool=Some(LibraryTool::Staging);
+            }
+        });
+
         ui.collapsing("Add wireless command", |ui| self.wireless_editor(ui, false));
         ui.horizontal_wrapped(|ui| {
 
@@ -3882,6 +4145,7 @@ impl Studio {
         self.draw_icon(&ui.painter_at(r), id, target, rgb(fg));
     }
     fn preview_touch_command(&mut self, index: u8, label: &str, repeat: bool) {
+        if repeat && layout::base_info(&self.project.base).is_ok_and(|i| i.routes.get(index as usize)==Some(&mqtt::ROUTE)) { return; }
         let name = layout::base_info(&self.project.base)
             .ok()
             .and_then(|i| i.names.get(index as usize).cloned())
@@ -4164,7 +4428,7 @@ impl Studio {
                             .show_ui(ui, |ui| {
                                 for (i, name) in info.names.iter().enumerate() {
                                     if info.routes[i] != 3 {
-                                        ui.selectable_value(&mut self.source_command, i, name);
+                                        ui.selectable_value(&mut self.source_command, i, format!("{} [{}]", name, match info.routes[i] { 0=>"IR", 1=>"UDP", 2=>"GATT", 4=>"HID", 5=>"MQTT", _=>"Unknown" }));
                                     }
                                 }
                             });
@@ -4256,7 +4520,7 @@ impl Studio {
                         {
                             if ui.selectable_label(w.action == idx as u16, name).clicked() {
                                 w.action = idx as u16;
-                                if info.routes[idx] == 3 {
+                                if matches!(info.routes[idx],3 | mqtt::ROUTE) {
                                     w.repeat = false;
                                 }
                                 if w.label == "Command button" || w.label.is_empty() {
@@ -4331,7 +4595,7 @@ impl Studio {
                 });
         });
         let names = layout::base_info(&self.project.base)
-            .map(|i| i.names)
+            .map(|i| command_labels(&i))
             .unwrap_or_default();
         match w.kind {
             1 => {
@@ -4340,7 +4604,7 @@ impl Studio {
                 let repeat_allowed = layout::base_info(&self.project.base)
                     .ok()
                     .and_then(|i| i.routes.get(w.action as usize).copied())
-                    .is_some_and(|r| r != 3);
+                    .is_some_and(|r| !matches!(r,3 | mqtt::ROUTE));
                 if !repeat_allowed {
                     w.repeat = false;
                 }
@@ -4384,11 +4648,11 @@ impl Studio {
                     w.gesture[n] = a as u8;
                 }
                 let repeat_allowed = layout::base_info(&self.project.base).ok().is_some_and(|info| {
-                    w.gesture[..4].iter().all(|&a| a == 255 || info.routes.get(a as usize).is_some_and(|&r| r != 3))
+                    w.gesture[..4].iter().all(|&a| a == 255 || info.routes.get(a as usize).is_some_and(|&r| !matches!(r,3 | mqtt::ROUTE)))
                 });
                 if !repeat_allowed { w.repeat = false; }
                 ui.add_enabled(repeat_allowed, egui::Checkbox::new(&mut w.repeat, "Directional repeat"))
-                    .on_hover_text("Each earned travel step emits a discrete direction command; holding still does not repeat. Sequence commands cannot direction-repeat.");
+                    .on_hover_text("Each earned travel step emits a discrete direction command; holding still does not repeat. Sequence and MQTT commands cannot direction-repeat.");
                 if w.gesture[..4].iter().any(|&a| a == 255) {
                     ui.weak("Assign all four directions for a complete navigation touchpad.");
                 }
@@ -4431,16 +4695,33 @@ impl Studio {
             );
         });
     }
+    fn set_library_scope(&mut self, scope: LibraryScope) {
+        self.library_scope = scope;
+        self.library_expand_local = false;
+        self.db_active = scope != LibraryScope::Local && state_dir().join("catalog.sqlite3").exists();
+        self.db_brand.clear();
+        self.db_category.clear();
+        self.db_source.clear();
+        self.db_offset = 0;
+        self.db_search_generation = self.db_search_generation.wrapping_add(1);
+        self.db_search_due = None;
+        self.db_rows.clear();
+        self.db_count = 0;
+        self.db_error = None;
+        self.db_family = None;
+        self.model = None;
+        self.chosen.clear();
+        self.live_dialog = false;
+        self.catalog_remove_confirm = false;
+        if self.db_active { self.refresh_db(); }
+    }
     fn open_device_library(&mut self) {
         self.tab = 4;
-        if state_dir().join("catalog.sqlite3").exists() {
-            self.db_active = true;
-            self.db_offset = 0;
-            self.refresh_db();
-        }
+        self.set_library_scope(LibraryScope::All);
     }
     fn search_options(&self) -> discovery::Search {
         discovery::Search {
+            transport: self.library_scope.transport(),
             query: self.query.clone(),
             brand: self.db_brand.clone(),
             category: self.db_category.clone(),
@@ -4551,6 +4832,7 @@ impl Studio {
             .and_then(|id| catalog_db::alternatives(&db, id).ok())
             .unwrap_or_default();
         self.command_query.clear();
+        self.library_command_group.clear();
         self.live_confirm = false;
         self.live_dialog = false;
         self.live_tested = None;
@@ -4597,7 +4879,7 @@ impl Studio {
                             self.status = msg;
                         }
                         if backup_job != Some(false) {
-                            self.db_active = state_dir().join("catalog.sqlite3").exists();
+                            self.db_active = self.library_scope != LibraryScope::Local && state_dir().join("catalog.sqlite3").exists();
                             self.db_offset = 0;
                             self.db_inventory.clear();
                             self.db_catalog_count=None;
@@ -4660,102 +4942,123 @@ impl Studio {
         }
     }
     fn library(&mut self, ui: &mut egui::Ui) {
-        heading(
-            ui,
-            "Device Library",
-            "Find and test IR commands, add devices, and import your existing catalogs.",
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Device Library").size(29.).strong());
+            if ui.add(ui_skin::primary(ui, "plus", "Add device")).clicked() {
+                self.library_tool = Some(LibraryTool::Add);
+            }
+            ui.menu_button("Library tools", |ui| {
+                for (label, tool) in [
+                    ("Catalog settings", LibraryTool::Sources),
+                    ("Learned IR library", LibraryTool::Learned),
+                    ("Custom HID mappings", LibraryTool::HidMapping),
+                    ("MQTT broker configuration", LibraryTool::MqttBrokers),
+                    ("IR staging", LibraryTool::Staging),
+                    ("Catalog diagnostics", LibraryTool::Diagnostics),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.library_tool = Some(tool);ui.close_menu();
+                    }
+                }
+            });
+        });
         if self.db_backup_job.is_some() || self.db_count_worker.is_some() {
             ui.spinner();
-            ui.label("Catalog maintenance is in progress. Device Library will reopen when it finishes.");
+            ui.label("Catalog maintenance is in progress.");
             return;
         }
         let indexed = state_dir().join("catalog.sqlite3").exists();
-        if !indexed && self.cat.models.iter().all(|m| m.source == "synthetic-demo") {
-            panel(ui, |ui| {
-                ui_skin::section(ui, "search", "Get your first device");
-                ui.label("Import an IR file, restore an existing catalog, or choose an online IR source in Index sources below. Then search for your equipment and preview its automatic layout.");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(self.catalog_backup_idle(), ui_skin::primary(ui,"folder","Import IR file…")).clicked() {
-                        self.import_catalog();
-                    }
-                    if ui.add(ui_skin::button(ui,"download","Restore a catalog…")).clicked() {
-                        self.tab = 7;
-                    }
-                });
-            });
-            ui.add_space(8.);
+        if let Some(error) = &self.catalog_error {
+            ui.colored_label(Color32::LIGHT_RED, format!("Local catalog could not be read: {error}"));
         }
-        self.learned_ui(ui);
-        self.local_catalog_ui(ui);
-        self.stage_ui(ui);
-        ui.horizontal_wrapped(|ui| {
-            if indexed {
-                let n: usize = self.db_inventory.iter().map(|x| x.models).sum();
-                let label = if self.db_inventory.is_empty() {
-                    "Indexed catalog".into()
-                } else {
-                    format!("Indexed catalog ({n} records)")
-                };
-                if ui.selectable_label(self.db_active, label).clicked() && !self.db_active {
-                    self.db_active = true;
-                    self.db_category.clear();
-                    self.db_source.clear();
-                    self.db_brand.clear();
-                    self.db_offset = 0;
-                    self.refresh_db();
-                }
+        ui.horizontal(|ui| {
+            ui_skin::glyph(ui, "search", 19., ui.visuals().text_color());
+            let width = (ui.available_width() - 145.).max(160.);
+            let changed = ui.add(egui::TextEdit::singleline(&mut self.query)
+                .hint_text("Search manufacturer, model or command…").desired_width(width)).changed();
+            if changed {
+                self.library_expand_local=false;
+                if self.db_active {self.db_offset=0;self.refresh_db();}
             }
-            if ui
-                .selectable_label(
-                    !self.db_active,
-                    format!("Imported & opened ({})", self.cat.models.len()),
-                )
-                .clicked()
-                && self.db_active
-            {
-                self.db_active = false;
-                self.db_category.clear();
-                self.db_source.clear();
-                self.db_brand.clear();
-                self.db_search_generation = self.db_search_generation.wrapping_add(1);
-                self.db_search_due = None;
-                self.model = None;
-                self.chosen.clear();
-            }
-            if !indexed {
-                ui.weak(
-                    "No indexed database yet. Copy your Python catalog or index sources below.",
-                );
+            if ui.add(ui_skin::button(ui, "search", "Search")).clicked() && self.db_active {
+                self.db_offset = 0;self.refresh_db();
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Find device");
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Manufacturer, model number, command")
-                    .desired_width(330.),
-            );
-            if ui.button("Clear filters").clicked() {
-                self.query.clear();
-                self.db_brand.clear();
-                self.db_category.clear();
-                self.db_source.clear();
-                self.db_offset = 0;
-                if self.db_active {
-                    self.refresh_db();
+            for (scope, label) in [
+                (LibraryScope::All, "All devices"),
+                (LibraryScope::Infrared, "Infrared"),
+                (LibraryScope::Bluetooth, "Bluetooth LE"),
+                (LibraryScope::Mqtt, "MQTT"),
+                (LibraryScope::Local, "My library"),
+            ] {
+                if ui.selectable_label(self.library_scope == scope, label).clicked() && self.library_scope != scope {
+                    self.set_library_scope(scope);
                 }
             }
-            if search.changed() && self.db_active {
-                self.db_offset = 0;
-                self.refresh_db();
+            let filter_count = (!self.db_brand.is_empty()) as usize + (!self.db_category.is_empty()) as usize
+                + (!self.db_source.is_empty()) as usize + (!self.db_collapse) as usize + (!self.db_related) as usize;
+            let label = if filter_count == 0 { "Filters".into() } else { format!("Filters ({filter_count})") };
+            ui.menu_button(label, |ui| self.library_filters(ui));
+            if self.library_scope == LibraryScope::Local && ui.add(ui_skin::button(ui, "remote", format!("Learned IR ({})", self.ws.learned.len()))).clicked() {
+                self.library_tool=Some(LibraryTool::Learned);
             }
-            if ui.button("Search").clicked() && self.db_active {
-                self.db_offset = 0;
-                self.refresh_db();
+            if !self.query.is_empty() || !self.db_brand.is_empty() || !self.db_category.is_empty() || !self.db_source.is_empty() {
+                if ui.button("Clear filters").clicked() {
+                    self.query.clear(); self.db_brand.clear();self.db_category.clear();self.db_source.clear();
+                    self.db_offset = 0;if self.db_active { self.refresh_db(); }
+                }
             }
         });
-        ui.horizontal_wrapped(|ui| {
+        if !indexed && self.cat.models.iter().all(|m| m.source == "synthetic-demo") {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("No device sources yet.");
+                if ui.button("Import IR file…").clicked() { self.import_catalog(); }
+                if ui.button("Set up catalog sources…").clicked() { self.library_tool = Some(LibraryTool::Sources); }
+                if ui.button("Restore catalog…").clicked() { self.tab = 7; }
+            });
+        }
+        if self.db_worker.is_some() {
+            ui.horizontal(|ui| {ui.spinner();ui.weak("Catalog operation running; committed data retained.");});
+        }
+        if let Some(cancel) = &self.db_cancel {
+            if ui.button("Cancel catalog operation").clicked() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.status = "Cancellation requested; waiting for current file/response to finish.".into();
+            }
+        }
+        // Refresh once, including a fresh index after a completed catalog job.
+        if self.db_active && (self.db_query != self.query || self.db_count == usize::MAX) {
+            self.db_offset=0;self.refresh_db();
+        }
+        ui_skin::divider(ui);
+        let list_width = (ui.available_width() * 0.34).clamp(242., 350.);
+        let pane_height = ui.available_height().max(100.);
+        // Independent bounded panes: list/result paging cannot push the device
+        // detail and create-profile controls below the visible workspace.
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(list_width);
+                ui.set_max_width(list_width);
+                self.library_results(ui, pane_height);
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                let right = ui.available_width().max(200.);
+                ui.set_width(right);ui.set_max_width(right);
+                egui::ScrollArea::vertical().id_salt("library-detail").max_height(pane_height)
+                    .auto_shrink([false, false]).show(ui, |ui| {
+                        self.library_detail(ui);
+                    });
+            });
+        });
+        self.library_tool_window(ui.ctx());
+        self.library_dialogs(ui);
+    }
+
+    fn library_filters(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(260.);
+        ui.vertical(|ui| {
             let before = (
                 self.db_brand.clone(),
                 self.db_category.clone(),
@@ -4769,22 +5072,16 @@ impl Studio {
                     .hint_text("Any manufacturer")
                     .desired_width(150.),
             );
-            let (categories, source_ids) = if self.db_active {
-                self.db_filters.clone()
-            } else {
-                let mut cats: Vec<_> = self
-                    .cat
-                    .models
-                    .iter()
-                    .map(|m| discovery::category(&m.category))
-                    .collect();
-                cats.sort();
-                cats.dedup();
-                let mut src: Vec<_> = self.cat.models.iter().map(|m| m.source.clone()).collect();
-                src.sort();
-                src.dedup();
-                (cats, src)
-            };
+            let mut categories = if self.db_active { self.db_filters.0.clone() } else { vec![] };
+            let mut source_ids = if self.db_active { self.db_filters.1.clone() } else { vec![] };
+            for m in &self.cat.models {
+                if self.library_scope.transport().accepts(&m.source, &m.category) {
+                    categories.push(discovery::category(&m.category));
+                    source_ids.push(m.source.clone());
+                }
+            }
+            categories.sort();categories.dedup();
+            source_ids.sort();source_ids.dedup();
             egui::ComboBox::from_id_salt("library-category")
                 .selected_text(if self.db_category.is_empty() {
                     "All categories"
@@ -4832,7 +5129,429 @@ impl Studio {
                 self.refresh_db();
             }
         });
-        egui::CollapsingHeader::new("Manage catalog sources").default_open(!indexed).show(ui,|ui|{
+    }
+
+    fn library_results(&mut self, ui: &mut egui::Ui, pane_height: f32) {
+        let options = self.search_options();
+        let (mut local, local_family) = discovery::local_matches(&self.cat.models, &options);
+        // The simulation-only demo remains accessible in My library, never
+        // mixed with actual equipment results.
+        if self.library_scope != LibraryScope::Local {
+            local.retain(|&i| self.cat.models[i].source != "synthetic-demo");
+        }
+        // Avoid duplicating an already opened indexed hit on this page.
+        // My library deliberately retains the full opened/imported collection.
+        if self.db_active {
+            let ids: BTreeSet<_> = self.db_rows.iter().map(|r| r.id.as_str()).collect();
+            local.retain(|&i| self.cat.models[i].original["id"].as_str().is_none_or(|id| !ids.contains(id)));
+        }
+        if let Some(family) = local_family {
+            ui.colored_label(ui_skin::warning(ui.visuals().dark_mode), format!("Related local candidates for {family}; test before using."));
+        }
+        if self.db_active {
+            if self.search_busy() {
+                ui.horizontal(|ui| { ui.spinner();ui.weak("Searching catalog…"); });
+            } else if let Some(error) = &self.db_error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            } else if let Some(family) = &self.db_family {
+                ui.colored_label(ui_skin::warning(ui.visuals().dark_mode), format!("Related candidates for {family}; test before using."));
+            }
+        }
+        if self.db_load.is_some() {
+            ui.horizontal(|ui| {ui.spinner();ui.weak("Loading commands…");});
+        }
+        let rows = if self.db_active { self.db_rows.clone() } else { vec![] };
+        // Saved/imported matches and this indexed page share a single
+        // virtualized list; paging counts refer only to the indexed catalog.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(if self.library_scope == LibraryScope::Local { "My library" } else { "Search results" }).strong());
+            ui.weak(format!("{} local", local.len()));
+            if self.db_active && !self.search_busy() {
+                ui.weak(format!("· {} indexed", self.db_count));
+            }
+        });
+        if self.db_active && !self.search_busy() && self.db_error.is_none() {
+            ui.horizontal(|ui| {
+                let first = if self.db_count==0 {0} else {self.db_offset+1};
+                let last = (self.db_offset+discovery::PAGE).min(self.db_count);
+                if ui.add_enabled(self.db_offset > 0, egui::Button::new("Prev")).clicked() {
+                    self.db_offset = self.db_offset.saturating_sub(discovery::PAGE);self.refresh_db();
+                }
+                ui.weak(format!("{first}–{last}"));
+                if ui.add_enabled(self.db_offset+discovery::PAGE<self.db_count, egui::Button::new("Next")).clicked() {
+                    self.db_offset+=discovery::PAGE;self.refresh_db();
+                }
+            });
+        }
+        if local.is_empty() && rows.is_empty() && !self.search_busy() && self.db_load.is_none() {
+            ui.weak("No matching devices. Try another search or clear filters.");
+            if self.library_scope == LibraryScope::Mqtt || self.library_scope == LibraryScope::All {
+                if ui.add(ui_skin::button(ui, "wifi", "Add MQTT device…")).clicked() {
+                    self.mqtt_ui.new_device();self.library_tool=Some(LibraryTool::Mqtt);
+                }
+            }
+            if self.library_scope == LibraryScope::Bluetooth || self.library_scope == LibraryScope::All {
+                if ui.add(ui_skin::button(ui, "bluetooth", "Add BLE host…")).clicked() {
+                    self.library_tool = Some(LibraryTool::Bluetooth);
+                }
+            }
+        }
+        // Show a short local section ahead of the indexed page. The full
+        // set remains available without losing the current query/filters.
+        if !rows.is_empty() && local.len() > 3 {
+            let label = if self.library_expand_local { "Show fewer local".into() }
+                else {format!("Show all {} local",local.len())};
+            if ui.button(label).clicked() {self.library_expand_local=!self.library_expand_local;}
+            if !self.library_expand_local {local.truncate(3);}
+        }
+        let count = local.len() + rows.len();
+        let height = ui.available_height().min(pane_height).max(80.);
+        let active = self.db_load.is_none() && self.db_worker.is_none();
+        egui::ScrollArea::vertical().id_salt(("library-results", self.library_scope as u8))
+            .max_height(height).auto_shrink([false,false]).show_rows(ui, 65., count, |ui, range| {
+                for idx in range {
+                    if idx < local.len() {
+                        let i = local[idx];
+                        let m = &self.cat.models[i];
+                        let detail = format!("{} · {} commands", discovery::category(&m.category), m.commands.len());
+                        let chosen = library_device_card(ui, &m.brand, &m.model, &m.category, &m.source, &detail,
+                            self.model == Some(i), active);
+                        if chosen { self.select_model(i); }
+                    } else {
+                        let r = &rows[idx-local.len()];
+                        let selected = self.model.and_then(|i| self.cat.models.get(i))
+                            .is_some_and(|m| m.original["id"].as_str() == Some(r.id.as_str()));
+                        let detail = format!("{} · {}", discovery::category(&r.category), discovery::source_label(&r.source));
+                        if library_device_card(ui, &r.brand, &r.model, &r.category, &r.source, &detail, selected, active) {
+                            self.model = None;self.chosen.clear();self.live_dialog=false;
+                            let id = r.id.clone();let root = self.harmony_root.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.db_load_generation = self.db_search_generation;self.db_load = Some(rx);
+                            std::thread::spawn(move || {let _=tx.send(catalog_db::get(&state_dir().join("catalog.sqlite3"), &id, root.as_deref()));});
+                        }
+                    }
+                }
+            });
+    }
+
+    fn library_open_selected_hid_mapping(&mut self) {
+        if let Some(m) = self.model.and_then(|i| self.cat.models.get(i)) {
+            // Native host models retain metadata; an indexed copy has the
+            // same saved identity in each HID command.
+            let item = m.commands.iter().find(|c| c["kind"] == "hid").unwrap_or(&m.original);
+            let peer = m.original["peer"].as_str().or_else(|| item["peer"].as_str());
+            let ty = m.original["address_type"].as_u64().or_else(|| item["address_type"].as_u64());
+            self.hid_peer.clear();
+            self.hid_type = 0;
+            if let (Some(peer), Some(ty)) = (peer, ty) {
+                if let Ok(host) = ble_hid::Host::new(peer, ty.min(255) as u8, &m.model) {
+                    self.hid_peer = host.peer;self.hid_type=host.address_type;
+                }
+            }
+            self.hid_brand = m.brand.clone();self.hid_model = m.model.clone();
+        }
+        self.library_tool = Some(LibraryTool::HidMapping);
+    }
+
+    fn library_selected_actions(&mut self, ui: &mut egui::Ui) {
+        if let Some(i) = self.model {
+            ui.vertical(|ui| {
+                if self.cat.models[i].source != "synthetic-demo" && !discovery::is_network_catalog(&self.cat.models[i].source,&self.cat.models[i].category)
+                    && ui.button("Test selected model command…").clicked()
+                {
+                    ui.close_menu();
+                    self.live_dialog = true;
+                    self.live_index = 0;
+                    self.live_confirm=false;
+                    self.live_tested=None;
+                }
+                if ui.add_enabled(self.cat.models[i].source!="synthetic-demo" && !discovery::is_network_catalog(&self.cat.models[i].source,&self.cat.models[i].category) && self.worker.is_none(),egui::Button::new("Test next essential IR command…")).clicked(){
+                    if let Some(n)=command_manager::next_test(&self.cat.models[i].commands,&self.chosen,&self.observations){
+                        ui.close_menu();self.live_index=n;self.live_dialog=true;self.live_confirm=false;self.live_tested=None;
+                    }else{self.status="All executable candidates have recorded observations, or no supported IR commands are available.".into();}
+                }
+                if ui.add_enabled(self.ws.selected.is_some(),egui::Button::new("Manage current profile commands…")).clicked(){
+                    ui.close_menu();self.command_manager_open=true;self.command_name.clear();self.command_confirm=false;
+                }
+                if ui
+                    .add_enabled(
+                        self.ws.selected.is_some() && self.cat.models[i].source != "synthetic-demo",
+                        egui::Button::new("Add checked commands to current profile"),
+                    )
+                    .clicked()
+                {
+                    ui.close_menu();
+                    let mut p = self.project.clone();
+                    let result = (|| {
+                        for (j, v) in self.cat.models[i].commands.iter().enumerate() {
+                            if self.chosen.get(j) == Some(&true) {
+                                let (kind, b) = encode(v)?;
+                                workspace::append_command(
+                                    &mut p,
+                                    v["name"].as_str().unwrap_or("Command"),
+                                    kind,
+                                    &b,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if self.report(result).is_some() {
+                        let r = self.apply_command_change(p, "Commands added. Use Suggest layout to place them automatically, or edit manually.".into());
+                        if self.report(r).is_some() { self.tab = 3; }
+                    }
+                }
+            });
+        }
+    }
+
+    fn library_model_tools(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.model else { return; };
+        let Some(m) = self.cat.models.get(i) else { return; };
+        let count = self.chosen.iter().filter(|v| **v).count();
+        let mut save_learned=false;
+        let mut repair_model=false;
+            if ui.add_enabled(count>0 && m.source!="synthetic-demo" && !discovery::is_network_catalog(&m.source, &m.category),egui::Button::new("Save checked to learned IR library")).clicked(){ui.close_menu();save_learned=true;}
+            if ui.add_enabled(self.ws.selected.is_some() && !self.project.base.is_empty() && m.source!="synthetic-demo" && !discovery::is_network_catalog(&m.source, &m.category),egui::Button::new("Repair missing keys from this model")).on_hover_text("Use only a known model of the current equipment. Existing valid assignments are never replaced.").clicked(){ui.close_menu();repair_model=true;}
+        if save_learned {
+            let indices:Vec<_>=self.chosen.iter().enumerate().filter_map(|(j,b)|b.then_some(j)).collect();
+            let mut next=self.ws.learned.clone();
+            let r=learned::add_model(&mut next,m,&indices).and_then(|n|self.commit_learned(next,false).map(|_|n));
+            if let Some(n)=self.report(r){self.status=format!("Saved {n} new learned IR records; duplicates retained once.");}
+            return;
+        }
+        if repair_model {
+            let records=m.commands.clone();let mut p=self.project.clone();
+            let r=command_manager::repair(&mut p,&records).and_then(|changes|if changes.is_empty(){self.status="No unambiguous repairs found. Existing assignments preserved.".into();Ok(())}else{self.apply_command_change(p,format!("Repaired: {}",changes.join(", ")))});
+            self.report(r);
+            return;
+        }
+        let mut stage_selection=None;
+            if ui.add_enabled(count>0 && self.staging_error.is_none() && !discovery::is_network_catalog(&m.source, &m.category),egui::Button::new(format!("Stage {count} selected commands"))).clicked() {
+                ui.close_menu();stage_selection=Some(self.chosen.iter().enumerate().filter_map(|(j,v)|v.then_some(j)).collect::<Vec<_>>());
+            }
+            if ui.add_enabled(self.staging_error.is_none() && !discovery::is_network_catalog(&m.source, &m.category),egui::Button::new("Stage entire model")).on_hover_text("Includes catalog-only commands as source references, not necessarily executable.").clicked() {
+                ui.close_menu();stage_selection=Some((0..m.commands.len()).collect());
+            }
+        if let Some(indices)=stage_selection {
+            let r=interop::subset(m,&indices).and_then(|v|self.staging.add(v)).and_then(|q|self.commit_staging(q));
+            if self.report(r).is_some(){self.status=format!("Staged {} commands; PC only, no remote changes.",indices.len());}
+            return;
+        }
+    }
+
+    fn library_model_header(&mut self, ui: &mut egui::Ui, i: usize) {
+        let (brand, model, category, source) = {
+            let m=&self.cat.models[i];
+            (m.brand.clone(),m.model.clone(),m.category.clone(),m.source.clone())
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui_skin::icon_tile(ui, library_device_icon(&brand,&model,&category,&source), 42.);
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width()-125.).max(120.));
+                let title=format!("{brand} {model}");
+                ui.add(egui::Label::new(RichText::new(&title).size(21.).strong()).truncate()).on_hover_text(title);
+                ui.weak(format!("{} · {}", discovery::category(&category), library_transport_label(&source,&category)));
+            });
+            ui.menu_button("Device actions", |ui| {
+                self.library_selected_actions(ui);
+                ui.separator();
+                self.library_model_tools(ui);
+                if ui.button("Manage local model…").clicked() {
+                    self.catalog_remove_confirm=false;self.library_tool=Some(LibraryTool::LocalModel);ui.close_menu();
+                }
+                if discovery::is_mqtt_catalog(&source,&category) && ui.button("MQTT mappings…").clicked() {
+                    self.mqtt_open_selected(i);ui.close_menu();
+                }
+                if discovery::is_hid_catalog(&source,&category) && ui.button("Custom HID mappings…").clicked() {
+                    self.library_open_selected_hid_mapping();ui.close_menu();
+                }
+            });
+        });
+    }
+
+    fn library_detail(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.model else {
+            ui_skin::section(ui, "remote", "Choose a device");
+            ui.weak("Select a search result to review commands and create a profile.");
+            return;
+        };
+        self.library_model_header(ui, i);
+        let m = &self.cat.models[i];
+        if discovery::is_hid_catalog(&m.source, &m.category) {
+            ui.label("Known BLE host · select keyboard and consumer mappings. Install and test on PicoRem.");
+        } else if discovery::is_mqtt_catalog(&m.source,&m.category) {
+            ui.label("MQTT publish mappings · configure matching broker slots on PicoRem. Select commands to generate or extend a profile.");
+        } else {
+            ui.label("Review recommended commands, test against your actual equipment, then create a profile.");
+        }
+        if m.source == "synthetic-demo" {
+            ui.colored_label(
+                IRIS,
+                "Synthetic demonstration — cannot create a transferable profile.",
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("Profile name");
+            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(190.));
+        });
+        let count = self.chosen.iter().filter(|x| **x).count();
+        let supported = self.catalog_supported.iter().filter(|&&v| v).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Navigation");
+            ui.selectable_value(&mut self.catalog_nav, hybrid_layout::Navigation::Buttons, "Directional buttons");
+            ui.selectable_value(&mut self.catalog_nav, hybrid_layout::Navigation::Gesture, "Gesture touchpad");
+        });
+        if !self.catalog_hybrid.as_ref().is_some_and(|p| p.matches(i, &self.name, &self.chosen, self.catalog_nav)) {
+            self.catalog_hybrid = Some(CatalogHybrid::new(i, m, &self.name, &self.chosen, self.catalog_nav));
+        }
+        ui.label(format!("{count} of {supported} supported commands selected · {} catalog-only", m.commands.len().saturating_sub(supported)));
+        if count < supported {
+            ui.colored_label(IRIS, format!("{} supported commands are not selected; they remain in the library.", supported - count));
+        }
+        let ready = match self.catalog_hybrid.as_ref().map(|p| &p.result) {
+            Some(Ok(plan)) => {
+                ui.label(plan.coverage.summary());
+                ui.collapsing("Preview automatic layout", |ui| hybrid_overview(ui, plan));
+                true
+            }
+            Some(Err(e)) => {
+                if count > 0 { ui.colored_label(IRIS, e); }
+                false
+            }
+            None => false,
+        };
+        if ui.add_enabled(ready, ui_skin::primary(ui, "plus", &format!("Create device profile ({count} commands)"))).clicked() {
+            if let Some(Ok(plan)) = self.catalog_hybrid.as_ref().map(|p| &p.result) {
+                let mut project = plan.project.clone();
+                let summary = plan.coverage.summary();
+                // The preview may be reused. Each committed profile
+                // must nevertheless receive a distinct device identity.
+                let result = project.fork_identity().map(|_| project);
+                if let Some(project) = self.report(result) {
+                    self.add_context(project, "Catalog device".into(), 3);
+                    self.status = format!("Hybrid layout created: {summary}. Review before transfer.");
+                }
+            }
+            return;
+        }
+        ui.separator();
+        ui_skin::section(ui, "remote", "Commands");
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.command_query).hint_text("Find command").desired_width(170.));
+            let groups: BTreeSet<_> = m.commands.iter().map(|v| hybrid_layout::catalog_command_group(v["name"].as_str().unwrap_or(""))).collect();
+            egui::ComboBox::from_id_salt("library-command-group")
+                .selected_text(if self.library_command_group.is_empty() { "All groups" } else { &self.library_command_group })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.library_command_group, String::new(), "All groups");
+                    for group in groups { ui.selectable_value(&mut self.library_command_group, group.into(), group); }
+                });
+        ui.menu_button("Select commands", |ui| {
+            if ui.button("Recommended").clicked() {
+                ui.close_menu();
+                let all = self.catalog_supported.clone();
+                self.chosen = if hybrid_layout::device(m, &self.name, &all, self.catalog_nav).is_ok() {
+                    all
+                } else {
+                    studio_tools::suggested(m)
+                };
+            }
+            if ui.button("All supported").clicked() {
+                ui.close_menu();
+                self.chosen = self.catalog_supported.clone();
+            }
+            if ui.button("Clear selection").clicked() {
+                ui.close_menu();
+                self.chosen.fill(false);
+            }
+        });
+        });
+        let filtered: Vec<_> = m
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| discovery::command_matches(&self.command_query, v)
+                && (self.library_command_group.is_empty()
+                    || hybrid_layout::catalog_command_group(v["name"].as_str().unwrap_or("")) == self.library_command_group.as_str()))
+            .map(|(n, _)| n)
+            .collect();
+        if filtered.is_empty() {
+            ui.weak("No commands match this group or search.");
+        }
+        egui::ScrollArea::vertical().id_salt(("commands", i)).max_height(340.).show_rows(
+            ui, 48., filtered.len(), |ui, range| {
+                for n in range {
+                    let j = filtered[n];
+                    let v = &m.commands[j];
+                    let result = encode(v);
+                    let available = result.is_ok() && m.source != "synthetic-demo";
+                    let name = v["name"].as_str().unwrap_or("Unnamed");
+                    ui.vertical(|ui| {
+                        ui.set_min_height(48.);
+                        ui.horizontal(|ui| {
+                            let room = (ui.available_width() - 136.).max(80.);
+                            let limit = ((room / 8.).max(8.) as usize).min(48);
+                            let display = library_short_text(name,limit);
+                            ui.add_enabled(available, egui::Checkbox::new(&mut self.chosen[j], display)).on_hover_text(name);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(available && v["kind"] != "hid" && v["kind"] != "mqtt", egui::Button::new("Test…"))
+                                    .on_hover_text(if v["kind"] == "hid" || v["kind"] == "mqtt" { "Install and test this command on PicoRem, or use its mapping editor" } else { "Open command test" }).clicked() {
+                                    self.live_index=j;self.live_dialog=true;self.live_confirm=false;self.live_tested=None;
+                                }
+                                if ui.button("Inspect").clicked() {self.record_details=Some(v.clone());}
+                            });
+                        });
+                        let protocol = v["protocol"].as_str().unwrap_or(v["kind"].as_str().unwrap_or(""));
+                        let observed = self.observations.get(j).and_then(|v|v.as_deref()).unwrap_or("");
+                        let text = [if available {"Ready"} else {"Catalog only"}, protocol, observed]
+                            .into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" · ");
+                        ui.add(egui::Label::new(RichText::new(&text).small().color(ui_skin::muted(ui.visuals().dark_mode))).truncate())
+                            .on_hover_text(result.err().unwrap_or_else(||"Transferable; hardware response unverified".into()));
+                    });
+                }
+            },
+        );
+        ui.collapsing("Source details",|ui|{
+            ui.label(discovery::source_label(&m.source)).on_hover_text(&m.source);
+            ui.label(&m.path);
+            if let Some(license)=m.original["license"].as_str(){ui.weak(license);}
+            if let Some(rev)=m.original["revision"].as_str(){ui.weak(format!("Revision: {rev}"));}
+        });
+        if !self.db_alternatives.is_empty() {
+            ui.collapsing("Exact catalog alternatives", |ui| {
+                for row in self.db_alternatives.clone() {
+                    if ui
+                        .add_enabled(
+                            self.db_load.is_none(),
+                            egui::Button::new(format!(
+                                "{} {} · {}",
+                                row.brand, row.model, row.source
+                            )),
+                        )
+                        .clicked()
+                    {
+                        let root = self.harmony_root.clone();
+                        let (tx, rx) = mpsc::channel();
+                        self.db_load_generation = self.db_search_generation;
+                        self.db_load = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(catalog_db::get(
+                                &state_dir().join("catalog.sqlite3"),
+                                &row.id,
+                                root.as_deref(),
+                            ));
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn library_sources_ui(&mut self, ui: &mut egui::Ui) {
+        let indexed = state_dir().join("catalog.sqlite3").exists();
+        if ui.add(ui_skin::button(ui, "download", "Restore a catalog…")).clicked() {
+            self.tab=7;self.library_tool=None;
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import IR files…").clicked() {
                 self.import_catalog();
@@ -4865,8 +5584,9 @@ impl Studio {
                     })();
                     if let Some(n) = self.report(result) {
                         if n > 0 {
+                            self.set_library_scope(LibraryScope::Local);
                             self.select_model(self.cat.models.len() - 1);
-                            self.db_active = false;
+                            self.library_tool = None;
                         }
                         self.status =
                             format!("Imported {n} new capture model(s), not hardware validated.");
@@ -5005,123 +5725,13 @@ impl Studio {
                     });
                 }
             }
-        });
-        if self.db_worker.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Catalog operation running… Existing committed data is retained.");
-            });
+        
+    }
+
+    fn library_diagnostics_ui(&mut self, ui: &mut egui::Ui) {
+        if !state_dir().join("catalog.sqlite3").exists() {
+            ui.weak("No indexed catalog. Add catalog sources first.");return;
         }
-        if let Some(cancel) = &self.db_cancel {
-            if ui.button("Cancel catalog operation").clicked() {
-                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.status =
-                    "Cancellation requested; waiting for current file/response to finish.".into();
-            }
-        }
-        if let Some(i) = self.model {
-            ui.horizontal_wrapped(|ui| {
-                if self.cat.models[i].source != "synthetic-demo"
-                    && ui.button("Test selected model command…").clicked()
-                {
-                    self.live_dialog = true;
-                    self.live_index = 0;
-                    self.live_confirm=false;
-                    self.live_tested=None;
-                }
-                if ui.add_enabled(self.cat.models[i].source!="synthetic-demo" && self.worker.is_none(),egui::Button::new("Test next essential IR command…")).clicked(){
-                    if let Some(n)=command_manager::next_test(&self.cat.models[i].commands,&self.chosen,&self.observations){
-                        self.live_index=n;self.live_dialog=true;self.live_confirm=false;self.live_tested=None;
-                    }else{self.status="All executable candidates have recorded observations, or no supported IR commands are available.".into();}
-                }
-                if ui.add_enabled(self.ws.selected.is_some(),egui::Button::new("Manage current profile commands…")).clicked(){
-                    self.command_manager_open=true;self.command_name.clear();self.command_confirm=false;
-                }
-                if ui
-                    .add_enabled(
-                        self.ws.selected.is_some() && self.cat.models[i].source != "synthetic-demo",
-                        egui::Button::new("Add checked commands to current profile"),
-                    )
-                    .clicked()
-                {
-                    let mut p = self.project.clone();
-                    let result = (|| {
-                        for (j, v) in self.cat.models[i].commands.iter().enumerate() {
-                            if self.chosen.get(j) == Some(&true) {
-                                let (kind, b) = encode(v)?;
-                                workspace::append_command(
-                                    &mut p,
-                                    v["name"].as_str().unwrap_or("Command"),
-                                    kind,
-                                    &b,
-                                )?;
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if self.report(result).is_some() {
-                        self.project = p;
-                        self.status = "Commands added. Use Suggest layout to place them automatically, or edit manually.".into();
-                        self.tab = 3;
-                    }
-                }
-            });
-        }
-        if self.db_active {
-            if self.db_query != self.query || self.db_count == usize::MAX {
-                self.db_offset = 0;
-                self.refresh_db();
-            }
-            if self.search_busy() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Searching indexed catalog…");
-                });
-            } else if let Some(error) = &self.db_error {
-                ui.colored_label(Color32::LIGHT_RED, error);
-            } else {
-                if let Some(family) = &self.db_family {
-                    ui.colored_label(
-                        IRIS,
-                        format!(
-                            "No direct match. Related candidates for {family}; test before using."
-                        ),
-                    );
-                }
-                if self.db_count == 0 {
-                    ui.label("No matching indexed devices. Try less-specific filters, another source, or refresh catalog sources.");
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.db_offset > 0, egui::Button::new("Previous"))
-                        .clicked()
-                    {
-                        self.db_offset = self.db_offset.saturating_sub(discovery::PAGE);
-                        self.refresh_db();
-                    }
-                    ui.label(format!(
-                        "{}–{} of {} matching records",
-                        if self.db_count == 0 {
-                            0
-                        } else {
-                            self.db_offset + 1
-                        },
-                        (self.db_offset + discovery::PAGE).min(self.db_count),
-                        self.db_count
-                    ));
-                    if ui
-                        .add_enabled(
-                            self.db_offset + discovery::PAGE < self.db_count,
-                            egui::Button::new("Next"),
-                        )
-                        .clicked()
-                    {
-                        self.db_offset += discovery::PAGE;
-                        self.refresh_db();
-                    }
-                });
-            }
-            ui.collapsing("Catalog diagnostics",|ui|{
                 if ui.add_enabled(self.db_worker.is_none()&&self.coverage_worker.is_none()&&!self.search_busy()&&self.db_load.is_none(),egui::Button::new("Rebuild discovery index")).on_hover_text("Repair old native manufacturer/category labels and duplicate groups without changing model IDs or command data.").clicked(){
                     let (tx,rx)=mpsc::channel();self.db_worker=Some(rx);
                     let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));self.db_cancel=Some(cancel.clone());
@@ -5156,296 +5766,64 @@ impl Studio {
                         }
                     }
                 }
-            });
-        }
-        ui.separator();
-        let (matches, local_family) = if self.db_active {
-            (vec![], None)
-        } else {
-            discovery::local_matches(&self.cat.models, &self.search_options())
-        };
-        if let Some(family) = local_family {
-            ui.colored_label(
-                IRIS,
-                format!("Related candidates for {family}; test before using."),
-            );
-        }
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(330.);
-                if self.db_active {
-                    ui.label("Indexed models");
-                    if self.db_load.is_some() {
-                        ui.spinner();
-                        ui.weak("Loading code set…");
-                    }
-                    let rows = self.db_rows.clone();
-                    egui::ScrollArea::vertical().id_salt("db-models").show_rows(
-                        ui,
-                        44.,
-                        rows.len(),
-                        |ui, range| {
-                            for idx in range {
-                                let r = &rows[idx];
-                                if ui
-                                    .add_enabled(
-                                        self.db_load.is_none() && self.db_worker.is_none(),
-                                        egui::Button::new(format!(
-                                            "{} · {}\n{} · {}",
-                                            r.brand,
-                                            r.model,
-                                            discovery::category(&r.category),
-                                            discovery::source_label(&r.source)
-                                        ))
-                                        .min_size(Vec2::new(320., 40.)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.model = None;
-                                    self.chosen.clear();
-                                    let id = r.id.clone();
-                                    let root = self.harmony_root.clone();
-                                    let (tx, rx) = mpsc::channel();
-                                    self.db_load_generation = self.db_search_generation;
-                                    self.db_load = Some(rx);
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(catalog_db::get(
-                                            &state_dir().join("catalog.sqlite3"),
-                                            &id,
-                                            root.as_deref(),
-                                        ));
-                                    });
-                                }
+            
+    }
+
+    fn library_tool_window(&mut self, ctx: &egui::Context) {
+        let Some(tool) = self.library_tool else { return; };
+        let mut open=true;
+        egui::Window::new(tool.title()).id(egui::Id::new(("library-tool", tool as u8)))
+            .open(&mut open).collapsible(false).resizable(true).default_width(660.)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().id_salt(("tool-scroll", tool as u8))
+                    .max_height((ctx.screen_rect().height()-140.).max(200.)).show(ui, |ui| {
+                    match tool {
+                        LibraryTool::Add => {
+                            if ui.add(ui_skin::button(ui, "search", "Find an IR device")).clicked() {
+                                self.set_library_scope(LibraryScope::Infrared);self.library_tool=None;
                             }
-                        },
-                    );
-                } else {
-                    ui.label(format!("{} matching models", matches.len()));
-                    egui::ScrollArea::vertical()
-                        .id_salt("models")
-                        .max_height(ui.available_height())
-                        .show_rows(ui, 44., matches.len(), |ui, range| {
-                            for idx in range {
-                                let i = matches[idx];
-                                let m = &self.cat.models[i];
-                                if ui
-                                    .add_sized(
-                                        [320., 40.],
-                                        egui::Button::new(format!(
-                                            "{} · {}\n{} commands · {}",
-                                            m.brand,
-                                            m.model,
-                                            m.commands.len(),
-                                            m.category
-                                        ))
-                                        .selected(self.model == Some(i)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.select_model(i);
-                                }
+                            if ui.add(ui_skin::button(ui, "bluetooth", "Add or recover BLE host…")).clicked() {
+                                self.library_tool=Some(LibraryTool::Bluetooth);
                             }
-                        });
-                }
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                let Some(i) = self.model else {
-                    ui.heading("Choose a model");
-                    return;
-                };
-                let m = &self.cat.models[i];
-                ui.heading(format!("{} {}", m.brand, m.model));
-                ui.label("Review recommended commands, test against your actual equipment, then create a profile.");
-                ui.label(discovery::source_label(&m.source)).on_hover_text(&m.source);
-                ui.collapsing("Source details",|ui|{
-                    ui.label(&m.path);
-                    if let Some(license)=m.original["license"].as_str(){ui.weak(license);}
-                    if let Some(rev)=m.original["revision"].as_str(){ui.weak(format!("Revision: {rev}"));}
-                });
-                if !self.db_alternatives.is_empty() {
-                    ui.collapsing("Exact catalog alternatives", |ui| {
-                        for row in self.db_alternatives.clone() {
-                            if ui
-                                .add_enabled(
-                                    self.db_load.is_none(),
-                                    egui::Button::new(format!(
-                                        "{} {} · {}",
-                                        row.brand, row.model, row.source
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                let root = self.harmony_root.clone();
-                                let (tx, rx) = mpsc::channel();
-                                self.db_load_generation = self.db_search_generation;
-                                self.db_load = Some(rx);
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(catalog_db::get(
-                                        &state_dir().join("catalog.sqlite3"),
-                                        &row.id,
-                                        root.as_deref(),
-                                    ));
-                                });
+                            if ui.add(ui_skin::button(ui, "wifi", "Add MQTT device…")).clicked() {
+                                self.mqtt_ui.new_device();
+                                self.library_tool=Some(LibraryTool::Mqtt);
+                            }
+                            if ui.add(ui_skin::button(ui, "folder", "Import IR files…")).clicked() {
+                                self.import_catalog();
+                            }
+                            if ui.add(ui_skin::button(ui, "edit", "Paste Pronto…")).clicked() {
+                                self.pronto_open=true;self.library_tool=None;
+                            }
+                            if ui.add(ui_skin::button(ui, "remote", "Learned IR library…")).clicked() {
+                                self.library_tool=Some(LibraryTool::Learned);
+                            }
+                            if ui.add(ui_skin::button(ui, "settings", "Catalog settings…")).clicked() {
+                                self.library_tool=Some(LibraryTool::Sources);
                             }
                         }
-                    });
-                }
-                if m.source == "synthetic-demo" {
-                    ui.colored_label(
-                        IRIS,
-                        "Synthetic demonstration — cannot create a transferable profile.",
-                    );
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Profile name");
-                    ui.text_edit_singleline(&mut self.name);
-                    if ui.button("Recommended").clicked() {
-                        let all = self.catalog_supported.clone();
-                        self.chosen = if hybrid_layout::device(m, &self.name, &all, self.catalog_nav).is_ok() {
-                            all
-                        } else {
-                            studio_tools::suggested(m)
-                        };
-                    }
-                    if ui.button("All supported").clicked() {
-                        self.chosen = self.catalog_supported.clone();
-                    }
-                    if ui.button("Clear selection").clicked() {
-                        self.chosen.fill(false);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Find command");
-                    ui.text_edit_singleline(&mut self.command_query);
-                });
-                let count = self.chosen.iter().filter(|x| **x).count();
-                let supported = self.catalog_supported.iter().filter(|&&v| v).count();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Navigation");
-                    ui.selectable_value(&mut self.catalog_nav, hybrid_layout::Navigation::Buttons, "Directional buttons");
-                    ui.selectable_value(&mut self.catalog_nav, hybrid_layout::Navigation::Gesture, "Gesture touchpad");
-                });
-                if !self.catalog_hybrid.as_ref().is_some_and(|p| p.matches(i, &self.name, &self.chosen, self.catalog_nav)) {
-                    self.catalog_hybrid = Some(CatalogHybrid::new(i, m, &self.name, &self.chosen, self.catalog_nav));
-                }
-                ui.label(format!("{count} of {supported} supported commands selected · {} catalog-only", m.commands.len().saturating_sub(supported)));
-                if count < supported {
-                    ui.colored_label(IRIS, format!("{} supported commands are not selected; they remain in the library.", supported - count));
-                }
-                let ready = match self.catalog_hybrid.as_ref().map(|p| &p.result) {
-                    Some(Ok(plan)) => {
-                        ui.label(plan.coverage.summary());
-                        ui.collapsing("Preview automatic layout", |ui| hybrid_overview(ui, plan));
-                        true
-                    }
-                    Some(Err(e)) => {
-                        if count > 0 { ui.colored_label(IRIS, e); }
-                        false
-                    }
-                    None => false,
-                };
-                if ui.add_enabled(ready, ui_skin::primary(ui, "plus", &format!("Create device profile ({count} commands)"))).clicked() {
-                    if let Some(Ok(plan)) = self.catalog_hybrid.as_ref().map(|p| &p.result) {
-                        let mut project = plan.project.clone();
-                        let summary = plan.coverage.summary();
-                        // The preview may be reused. Each committed profile
-                        // must nevertheless receive a distinct device identity.
-                        let result = project.fork_identity().map(|_| project);
-                        if let Some(project) = self.report(result) {
-                            self.add_context(project, "Catalog device".into(), 3);
-                            self.status = format!("Hybrid layout created: {summary}. Review before transfer.");
+                        LibraryTool::Bluetooth => {
+                            self.hid_catalog_ui(ui);
+                            if ui.add(ui_skin::button(ui, "edit", "Custom HID mappings…")).clicked() {
+                                self.library_tool=Some(LibraryTool::HidMapping);
+                            }
                         }
+                        LibraryTool::HidMapping => self.hid_command_editor(ui),
+                        LibraryTool::Mqtt => self.mqtt_mapping_ui(ui),
+                        LibraryTool::MqttBrokers => self.mqtt_broker_ui(ui),
+                        LibraryTool::Learned => self.learned_ui(ui),
+                        LibraryTool::Sources => self.library_sources_ui(ui),
+                        LibraryTool::Staging => self.stage_ui(ui),
+                        LibraryTool::Diagnostics => self.library_diagnostics_ui(ui),
+                        LibraryTool::LocalModel => self.local_catalog_ui(ui),
                     }
-                    return;
-                }
-                let mut save_learned=false;
-                let mut repair_model=false;
-                ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(count>0 && m.source!="synthetic-demo",egui::Button::new("Save checked to learned IR library")).clicked(){save_learned=true;}
-                    if ui.add_enabled(self.ws.selected.is_some() && !self.project.base.is_empty() && m.source!="synthetic-demo",egui::Button::new("Repair missing keys from this model")).on_hover_text("Use only a known model of the current equipment. Existing valid assignments are never replaced.").clicked(){repair_model=true;}
+                    if ui.button("Close").clicked() { self.library_tool=None; self.mqtt_ui.reset_test_approval(); }
                 });
-                if save_learned {
-                    let indices:Vec<_>=self.chosen.iter().enumerate().filter_map(|(j,b)|b.then_some(j)).collect();
-                    let mut next=self.ws.learned.clone();
-                    let r=learned::add_model(&mut next,m,&indices).and_then(|n|self.commit_learned(next,false).map(|_|n));
-                    if let Some(n)=self.report(r){self.status=format!("Saved {n} new learned IR records; duplicates retained once.");}
-                    return;
-                }
-                if repair_model {
-                    let records=m.commands.clone();let mut p=self.project.clone();
-                    let r=command_manager::repair(&mut p,&records).and_then(|changes|if changes.is_empty(){self.status="No unambiguous repairs found. Existing assignments preserved.".into();Ok(())}else{self.apply_command_change(p,format!("Repaired: {}",changes.join(", ")))});
-                    self.report(r);
-                    return;
-                }
-                let mut stage_selection=None;
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(count>0 && self.staging_error.is_none(),egui::Button::new(format!("Stage {count} selected commands"))).clicked() {
-                        stage_selection=Some(self.chosen.iter().enumerate().filter_map(|(j,v)|v.then_some(j)).collect::<Vec<_>>());
-                    }
-                    if ui.add_enabled(self.staging_error.is_none(),egui::Button::new("Stage entire model")).on_hover_text("Includes catalog-only commands as source references, not necessarily executable.").clicked() {
-                        stage_selection=Some((0..m.commands.len()).collect());
-                    }
-                });
-                if let Some(indices)=stage_selection {
-                    let r=interop::subset(m,&indices).and_then(|v|self.staging.add(v)).and_then(|q|self.commit_staging(q));
-                    if self.report(r).is_some(){self.status=format!("Staged {} commands; PC only, no remote changes.",indices.len());}
-                    return;
-                }
-                let filtered: Vec<_> = m
-                    .commands
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| discovery::command_matches(&self.command_query, v))
-                    .map(|(n, _)| n)
-                    .collect();
-                egui::ScrollArea::vertical().id_salt("commands").show_rows(
-                    ui,
-                    29.,
-                    filtered.len(),
-                    |ui, range| {
-                        for n in range {
-                            let j = filtered[n];
-                            let v = &m.commands[j];
-                            let result = encode(v);
-                            let available = result.is_ok() && m.source != "synthetic-demo";
-                            ui.horizontal(|ui| {
-                                ui.add_enabled(
-                                    available,
-                                    egui::Checkbox::new(
-                                        &mut self.chosen[j],
-                                        v["name"].as_str().unwrap_or("Unnamed"),
-                                    ),
-                                );
-                                ui.label(if available { "Ready" } else { "Catalog only" })
-                                    .on_hover_text(result.err().unwrap_or_else(|| {
-                                        "Transferable; hardware response unverified".into()
-                                    }));
-                                ui.weak(
-                                    v["protocol"]
-                                        .as_str()
-                                        .unwrap_or(v["kind"].as_str().unwrap_or("")),
-                                );
-                                if let Some(Some(observed)) = self.observations.get(j) {
-                                    ui.weak(observed);
-                                }
-                                if ui.button("Inspect").clicked() {
-                                    self.record_details = Some(v.clone());
-                                }
-                                if ui
-                                    .add_enabled(available, egui::Button::new("Test…"))
-                                    .clicked()
-                                {
-                                    self.live_index = j;
-                                    self.live_dialog = true;
-                                    self.live_confirm = false;
-                                }
-                            });
-                        }
-                    },
-                );
             });
-        });
+        if !open { self.library_tool=None; self.mqtt_ui.reset_test_approval(); }
+    }
+
+    fn library_dialogs(&mut self, ui: &mut egui::Ui) {
         if self.pronto_open {
             egui::Window::new("Paste Pronto learned codes").default_width(540.).show(ui.ctx(),|ui|{
                 ui.label("Paste learned 0000 code or named lines. Data stays local until selected for transfer.");
@@ -5453,7 +5831,7 @@ impl Studio {
                 ui.horizontal(|ui|{
                     if ui.button("Import").clicked(){
                         let result=sources::parse(&format!("{}.pronto",self.pronto_name.trim()),&self.pronto_text,"local Pronto").and_then(|models|self.cat.add_models(models));
-                        if let Some(n)=self.report(result){let saved=self.save_catalog();if self.report(saved).is_some(){if n>0{self.select_model(self.cat.models.len()-1);self.db_active=false;}self.pronto_open=false;self.status=format!("Imported {n} new Pronto model(s)");}}
+                        if let Some(n)=self.report(result){let saved=self.save_catalog();if self.report(saved).is_some(){if n>0{self.set_library_scope(LibraryScope::Local);self.select_model(self.cat.models.len()-1);self.library_tool=None;}self.pronto_open=false;self.status=format!("Imported {n} new Pronto model(s)");}}
                     }
                     if ui.button("Save to learned IR").clicked(){
                         let r=(||->Result<usize>{
@@ -5571,7 +5949,7 @@ impl Studio {
             if let Some(n) = self.key_selected {
                 ui.label(format!("{} assignment", KEYS[n]));
                 let mut a = self.project.base[40 + n] as u16;
-                choose_command(ui, "physical-inspector", &i.names, &mut a, true);
+                choose_command(ui, "physical-inspector", &command_labels(&i), &mut a, true);
                 self.project.base[40 + n] = a as u8;
             }
             if ui.button("Auto-map missing keys").clicked() {
@@ -5584,7 +5962,7 @@ impl Studio {
                 for (n, label) in ["Up", "Left", "OK", "Right", "Down"].iter().enumerate() {
                     ui.label(*label);
                     let mut a = self.project.base[i.ext + 24 + n] as u16;
-                    choose_command(ui, ("nav", n), &i.names, &mut a, true);
+                    choose_command(ui, ("nav", n), &command_labels(&i), &mut a, true);
                     self.project.base[i.ext + 24 + n] = a as u8;
                 }
             });
@@ -6084,7 +6462,7 @@ impl Studio {
                             .show_ui(ui, |ui| {
                                 for (j, name) in info.names.iter().enumerate() {
                                     if info.routes[j] != 3 {
-                                        ui.selectable_value(command, j as u8, name);
+                                        ui.selectable_value(command, j as u8, format!("{} [{}]", name, match info.routes[j] { 0=>"IR", 1=>"UDP", 2=>"GATT", 4=>"HID", 5=>"MQTT", _=>"Unknown" }));
                                     }
                                 }
                             });
@@ -6257,6 +6635,7 @@ impl Studio {
         }
     }
     fn invalidate_remote(&mut self) {
+        self.mqtt_ui.reset_remote();
         self.info = None;
         self.remote = None;
         self.entries.clear();
@@ -6918,6 +7297,7 @@ impl Studio {
 
         }
         if idle {
+            ui.collapsing("MQTT broker configuration", |ui| self.mqtt_broker_ui(ui));
             ui.collapsing("Wi-Fi setup over USB", |ui| {
                 if self.wifi {
                     ui.label("Switch to USB to provision the ESP32.");
@@ -7002,6 +7382,12 @@ impl Studio {
             ui.label("Working — do not unplug or close the remote session.");
         }
     }
+}
+fn command_labels(i: &layout::BaseInfo) -> Vec<String> {
+    i.names.iter().zip(&i.routes).map(|(name, route)| {
+        let label = match route { 0 => "IR", 1 => "UDP", 2 => "GATT", 3 => "Sequence", 4 => "HID", 5 => "MQTT", _ => "Unknown" };
+        format!("{name} [{label}]")
+    }).collect()
 }
 fn choose_command(
     ui: &mut egui::Ui,
@@ -7128,7 +7514,8 @@ impl Studio {
         if let Some(record) = self.record_details.clone() {
             let mut open = true;
             egui::Window::new(format!(
-                "IR record — {}",
+                "{} record — {}",
+                match record["kind"].as_str() { Some("mqtt") => "MQTT", Some("hid") => "HID", Some("udp") => "UDP", Some("ble") => "BLE", _ => "IR" },
                 record["name"].as_str().unwrap_or("Command")
             ))
             .open(&mut open)
@@ -7428,6 +7815,69 @@ fn iris_fill(dark: bool) -> Color32 {
         Color32::from_rgb(220, 209, 245)
     }
 }
+fn library_short_text(s: &str, max_chars: usize) -> String {
+    let mut chars=s.chars();
+    let mut value:String=chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { value.push('…'); }
+    value
+}
+fn library_device_icon(brand: &str, model: &str, category: &str, source: &str) -> &'static str {
+    let cat = discovery::category(category).to_ascii_lowercase();
+    // Prefer the semantic equipment icon over transport when category is known.
+    match cat.as_str() {
+        "tvs" | "projectors" => "tv",
+        "soundbars" | "av receivers" | "receivers" | "processors" | "cd" => "speaker",
+        "media players" | "blu-ray" | "dvd" | "vcrs" => "film",
+        "game consoles" => "game",
+        _ => {
+            let icon = ui_skin::context_icon(brand, model, false);
+            if icon == "remote" && discovery::is_hid_catalog(source, category) { "bluetooth" } else if icon == "remote" && discovery::is_mqtt_catalog(source, category) { "wifi" } else { icon }
+        }
+    }
+}
+fn library_transport_label(source: &str, category: &str) -> &'static str {
+    if source == "synthetic-demo" { "Demo" }
+    else if discovery::is_hid_catalog(source, category) { "BLE HID" }
+    else if discovery::is_mqtt_catalog(source, category) { "MQTT" }
+    else { "IR catalog" }
+}
+/// Fixed-height virtual rows. Clip very long database metadata; preserve
+/// exact names, source and category in the tooltip and selected detail.
+fn library_device_card(ui: &mut egui::Ui, brand: &str, model: &str, category: &str,
+    source: &str, detail: &str, selected: bool, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let dark = ui.visuals().dark_mode;
+        let (r, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 65.), Sense::click());
+        let title = format!("{brand} {model}");
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, &title));
+        if ui.is_rect_visible(r) {
+            let p=ui.painter_at(r);
+            let fill=if selected {ui_skin::selected_fill(dark)} else if response.hovered() && enabled {
+                ui.visuals().widgets.hovered.bg_fill
+            } else {ui_skin::card_fill(dark)};
+            p.rect_filled(r, 7., fill);
+            p.rect_stroke(r, 7., Stroke::new(1., if selected || response.has_focus() {
+                ui_skin::accent(dark)
+            } else {ui_skin::edge(dark)}));
+            ui_skin::paint(&p, library_device_icon(brand,model,category,source),
+                Rect::from_center_size(r.left_center()+Vec2::new(21.,0.),Vec2::splat(23.)),
+                if enabled {ui_skin::accent(dark)} else {ui_skin::muted(dark)});
+            // The complete strings are always available by hovering, even
+            // when an imported database supplied a very long model ID.
+            let clip=Rect::from_min_max(r.min+Vec2::new(40.,4.), r.max-Vec2::new(8.,3.));
+            let p=p.with_clip_rect(clip);
+            let x=r.left()+43.;
+            p.text(egui::pos2(x,r.top()+12.),Align2::LEFT_CENTER,brand,FontId::proportional(13.),ui.visuals().strong_text_color());
+            p.text(egui::pos2(x,r.top()+30.),Align2::LEFT_CENTER,model,FontId::proportional(14.),ui.visuals().text_color());
+            p.text(egui::pos2(x,r.top()+48.),Align2::LEFT_CENTER,
+                format!("{} · {detail}",library_transport_label(source,category)),FontId::proportional(11.),ui_skin::muted(dark));
+        }
+        response.on_hover_text(format!("{title}
+{}
+{detail}", discovery::source_label(source))).clicked()
+    }).inner && enabled
+}
+
 fn heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(RichText::new(title).size(29.).strong());
     ui.label(

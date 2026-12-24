@@ -33,7 +33,11 @@ static uint8_t prx_ble_command(uint8_t op,const uint8_t *p,uint8_t len,uint8_t *
   *out_n=14;return PRB_OK;}
  case PRX_BLE_DISCONNECT:
   if(len)return PRB_BAD_LENGTH;
-  if(h==UINT16_MAX)return PRB_BAD_VALUE;
+  if(h==UINT16_MAX){
+   if(!ble_initialized||(!ble_retry.pending&&st.ble!=PRB_STARTING&&st.ble!=PRB_CONNECTING&&st.ble!=PRB_ADVERTISING))return PRB_BAD_VALUE;
+   esp_err_t e=ble_off();if(e){*native=e;return PRB_HW_ERROR;}return PRB_OK;
+  }
+  ble_cancel_retry();if(ble_hid_peer((uint16_t)h))prx_hid_release_all((uint16_t)h,now);
   {int e=ble_gap_terminate((uint16_t)h,BLE_ERR_REM_USER_CONN_TERM);if(e){*native=e;return PRB_HW_ERROR;}}return PRB_OK;
  case PRX_BLE_BONDS:{
   if(len)return PRB_BAD_LENGTH;
@@ -88,20 +92,22 @@ static uint8_t prx_ble_command(uint8_t op,const uint8_t *p,uint8_t len,uint8_t *
  case PRX_HID_ENABLE:
   if(len!=1||p[0]>1)return PRB_BAD_VALUE;
   if(ble_initialized)return PRB_BUSY;
-  prx_hid_enabled=p[0];return PRB_OK;
+  prx_hid_enabled=p[0];prx_hid_configured=true;return PRB_OK;
  case PRX_HID_REPORT:{
-  if(!connected||!prx_hid_enabled||!prx_ble_encrypted((uint16_t)h)||len<1||p[0]>1||len!=(p[0]?3u:9u))return PRB_BAD_VALUE;
-  unsigned i=p[0];uint8_t sub,suspend;
-  portENTER_CRITICAL(&prx_ble_mux);sub=prx_hid_sub[i];suspend=prx_hid_suspend;portEXIT_CRITICAL(&prx_ble_mux);
-  if(!(sub&1u)||suspend)return PRB_BAD_VALUE;
-  int e=prx_send_notify((uint16_t)h,prx_hid_handles[i],p+1,(uint8_t)(len-1),false);
+  if(!connected||len<1||!pr_hid_report_valid(p[0],p+1,len-1)||!ble_hid_peer((uint16_t)h)||!prx_hid_ready((uint16_t)h,p[0]))return PRB_BAD_VALUE;
+  unsigned i=p[0];
+  if(prx_hid_needs_neutral(i)&&pr_hid_nonzero(p+1,len-1))return PRB_BUSY;
+  int e=prx_hid_submit((uint16_t)h,i,p+1,len-1,now);
   if(e){*native=e;return PRB_HW_ERROR;}
-  portENTER_CRITICAL(&prx_ble_mux);memcpy(i?prx_hid_consumer:prx_hid_kbd,p+1,len-1);portEXIT_CRITICAL(&prx_ble_mux);
   ble_used=now;return PRB_OK;}
  case PRX_BLE_RECONNECT:{
   if(len!=8||p[0]>1||p[1]>3)return PRB_BAD_VALUE;
   uint8_t target[7];target[0]=(uint8_t)(p[1]&1u);memcpy(target+1,p+2,6);
-  return ble_connect(target,sizeof target,p[0]?PRB_BLE_PAIR:PRB_BLE_CONNECT);}
+  /* Secure saved-device reconnect is not permission to create a new
+   * bond. Pair explicitly if the stored identity was forgotten. */
+  uint8_t r=ble_connect(target,sizeof target,PRB_BLE_CONNECT);
+  if(r==PRB_OK)ble_require_bond=p[0]!=0;
+  return r;}
  case PRX_BLE_ADV_START:
   if(len!=3||p[0]>2||!prb_u16(p+1)||prb_u16(p+1)>60)return PRB_BAD_VALUE;
   if(ble_initialized&&st.ble!=PRB_ON)return PRB_BUSY;

@@ -52,12 +52,25 @@ static unsigned profile_category;
 static unsigned library_page,library_pages=1,library_count;
 static uint8_t library_slots[4];
 static bool library_manage;
-static char library_query[PR_OSK_CAP],command_query[PR_OSK_CAP];
+static char library_query[PR_OSK_NAME_MAX+1u],command_query[PR_OSK_NAME_MAX+1u];
 static pr_osk_t keyboard;
 static unsigned keyboard_purpose;
 static ui_page_t keyboard_return;
 static uint16_t keyboard_error;
-enum {OSK_LIBRARY,OSK_COMMANDS,OSK_RENAME};
+enum {OSK_LIBRARY,OSK_COMMANDS,OSK_RENAME,OSK_MQ_HOST,OSK_MQ_PORT,OSK_MQ_USER,OSK_MQ_PASS,OSK_MQ_TOPIC,OSK_MQ_PAYLOAD};
+static uint8_t mqtt_slot,mqtt_kind,mqtt_flags,mqtt_qos=1;
+static bool mqtt_clear_confirm,mqtt_invalid;
+static char mqtt_host[PR_MQ_HOST_MAX+1u],mqtt_port[6],mqtt_user[PR_MQ_USER_MAX+1u],mqtt_pass[PR_MQ_PASS_MAX+1u];
+static char mqtt_topic[PR_MQ_TOPIC_MAX+1u],mqtt_payload[PR_OSK_CAP];
+static bool osk_mqtt(void){return keyboard_purpose>=OSK_MQ_HOST;}
+static void mqtt_draft_clear(void){
+    pr_mqtt_wipe(mqtt_host,sizeof mqtt_host);pr_mqtt_wipe(mqtt_port,sizeof mqtt_port);
+    pr_mqtt_wipe(mqtt_user,sizeof mqtt_user);pr_mqtt_wipe(mqtt_pass,sizeof mqtt_pass);
+    pr_mqtt_wipe(mqtt_topic,sizeof mqtt_topic);pr_mqtt_wipe(mqtt_payload,sizeof mqtt_payload);
+    pr_mqtt_wipe(&keyboard,sizeof keyboard);mqtt_invalid=false;
+}
+static bool mqtt_page(ui_page_t p){return p==UI_MQTT||p==UI_MQTT_BROKER||p==UI_MQTT_PUBLISH;}
+
 const char *diag_ui_osk_text(void){return keyboard.text;}
 static uint8_t quick_slots[2]={PDP_NO_KEY,PDP_NO_KEY};
 static ui_delete_target_t activity_choice; /* slot and identity captured, verified on choice */
@@ -118,10 +131,8 @@ static const pr_wall_entry_t *active_wall(const diag_state_t *s);
 static uint16_t shown_stable,shown_tested,shown_released;
 static battery_state_t shown_battery;
 static bool battery_cache_valid;
-static rx_probe_view_t shown_rx;
-static bool rx_probe_cache_valid;
 static ui_page_t power_return=UI_POWER_MENU;
-static ui_page_t brightness_return=UI_APPEARANCE, ir_return=UI_DIAGNOSTICS;
+static ui_page_t brightness_return=UI_APPEARANCE;
 static unsigned theme_selected, mapping_page, wall_page, wall_selected;
 static unsigned storage_offset;
 static pr_storage_view_t storage_cache;
@@ -540,7 +551,8 @@ static void footer(const char *right) {
 }
 static void osk_start(unsigned purpose,const char *initial,ui_page_t back,const diag_state_t *s){
     keyboard_purpose=purpose;keyboard_return=back;keyboard_error=0;
-    pr_osk_begin(&keyboard,initial,PR_OSK_CAP-1u);
+    static const unsigned limits[]={PR_MQ_HOST_MAX,5,PR_MQ_USER_MAX,PR_MQ_PASS_MAX,PR_MQ_TOPIC_MAX,PR_OSK_CAP-1u};
+    pr_osk_begin(&keyboard,initial,purpose>=OSK_MQ_HOST?limits[purpose-OSK_MQ_HOST]:PR_OSK_NAME_MAX);
     diag_ui_open(UI_OSK,s);
 }
 static void osk_key(unsigned x,unsigned y,unsigned w,unsigned h,const char *caption,bool accent){
@@ -552,7 +564,9 @@ static void osk_field_draw(void){
     box(6,65,228,49,PANEL);
     char line[PR_OSK_CAP+2],visible[PR_OSK_CAP+2];
     unsigned pos=keyboard.cursor,begin=0;
-    memcpy(line,keyboard.text,pos);line[pos]='|';strcpy(line+pos+1,keyboard.text+pos);
+    if(keyboard_purpose==OSK_MQ_PASS){
+        size_t n=strlen(keyboard.text);memset(line,'*',pos);line[pos]='|';memset(line+pos+1,'*',n-pos);line[n+1]=0;
+    }else{memcpy(line,keyboard.text,pos);line[pos]='|';strcpy(line+pos+1,keyboard.text+pos);}
     char prefix[PR_OSK_CAP+2];memcpy(prefix,line,pos+1);prefix[pos+1]=0;
     while(width(&font_body,prefix+begin)>206u&&begin<pos)++begin;
     fit_text(visible,sizeof visible,line+begin,&font_body,212);
@@ -568,18 +582,116 @@ static void osk_keys_draw(void){
             osk_key(starts[r]+23*c,120+40*r,21,36,label,false);
         }
     }
-    osk_key(5,200,33,36,keyboard.mode==PR_OSK_SYMBOLS?"ABC":keyboard.shift?"UP":"Shift",keyboard.shift);
+    osk_key(5,200,33,36,keyboard.mode!=PR_OSK_ALPHA?"ABC":keyboard.shift?"UP":"Shift",keyboard.shift);
     osk_key(202,200,33,36,"Del",false);
-    osk_key(5,240,42,36,keyboard.mode==PR_OSK_SYMBOLS?"ABC":"123",false);
+    osk_key(5,240,42,36,keyboard.mode==PR_OSK_ALPHA?"123":keyboard.mode==PR_OSK_SYMBOLS?(osk_mqtt()?"#+=":"ABC"):"ABC",false);
     osk_key(49,240,30,36,"<",false);
     osk_key(81,240,78,36,"Space",false);
     osk_key(161,240,30,36,">",false);
     osk_key(193,240,42,36,"Clear",false);
 }
 static void osk_draw(void){
-    nested_heading(keyboard_purpose==OSK_RENAME?"Rename":keyboard_purpose==OSK_COMMANDS?"Search commands":"Search library",NULL);
+    static const char *const mq_names[]={"Broker host","Broker port","Username","Password","Publish topic","Message payload"};
+    nested_heading(osk_mqtt()?mq_names[keyboard_purpose-OSK_MQ_HOST]:keyboard_purpose==OSK_RENAME?"Rename":keyboard_purpose==OSK_COMMANDS?"Search commands":"Search library",NULL);
     osk_field_draw();osk_keys_draw();
-    footer(keyboard_purpose==OSK_RENAME?"Save":"Search");
+    footer(osk_mqtt()?"Done":keyboard_purpose==OSK_RENAME?"Save":"Search");
+}
+static const char *mqtt_notice(const diag_state_t *s){
+    if(s->mqtt_busy)return "Working...";
+    if(s->mqtt.slot!=mqtt_slot)return "Refresh to read this slot";
+    if(s->mqtt.reason==PR_MQ_ERR_CLEANUP)return s->mqtt.state==PR_MQ_ACK?"Broker ACK; restart modem":s->mqtt.state==PR_MQ_SENT?"Sent; restart modem":"Restart modem";
+    switch(s->mqtt.state){
+        case PR_MQ_CONFIGURED:return "Broker saved on modem";
+        case PR_MQ_SENT:return "Sent (unconfirmed)";
+        case PR_MQ_ACK:return "Broker ACK (QoS 1)";
+        case PR_MQ_CLEARED:return "Broker removed";
+        case PR_MQ_INFO_OK:return s->mqtt.present?"Broker configured":"Slot empty";
+        case PR_MQ_UNCERTAIN:return "Unknown - do not retry";
+        case PR_MQ_CANCELED:return "Canceled";
+        case PR_MQ_BUSY:return "Remote busy";
+        case PR_MQ_UNSUPPORTED:return "Modem v1.7+ required";
+        case PR_MQ_TIMEOUT:return "Operation timed out";
+        case PR_MQ_LINK:return "Modem link unavailable";
+        case PR_MQ_FAILED:case PR_MQ_REJECTED:
+            switch(s->mqtt.reason){
+                case PR_MQ_ERR_BROKER:return "Broker not configured";
+                case PR_MQ_ERR_WIFI:return "Saved Wi-Fi unavailable";
+                case PR_MQ_ERR_CLOCK:return "TLS requires trusted clock";
+                case PR_MQ_ERR_TRUST:return "TLS certificate unavailable";
+                case PR_MQ_ERR_AUTH:return "Broker authentication failed";
+                case PR_MQ_ERR_CONNECT:return "Broker connection failed";
+                case PR_MQ_ERR_CLEANUP:return "Restart modem before using";
+                default:return "Request failed / rejected";
+            }
+        default:return "Refresh to read this slot";
+    }
+}
+static void mqtt_home_draw(const diag_state_t *s){
+    char line[32];snprintf(line,sizeof line,"Broker slot %u of 4",mqtt_slot+1u);
+    bool available=!s->mqtt_busy&&!s->wireless.studio_owner;
+    dirty_card(75,32,line,NULL,available,false);
+    char host[72];const char *label=NULL;
+    if(s->mqtt.slot==mqtt_slot&&s->mqtt.meta_valid&&s->mqtt.present){
+        char address[PR_MQ_HOST_MAX+8u];snprintf(address,sizeof address,"%s:%u",s->mqtt.host,s->mqtt.port);
+        fit_text(host,sizeof host,address,&font_small,194);label=host;
+    }
+    dirty_card(110,35,mqtt_notice(s),label,false,false);
+    dirty_card(149,29,"Refresh broker",NULL,available,false);
+    dirty_card(181,29,"Configure / replace",NULL,available,false);
+    dirty_card(213,29,"Publish test message",NULL,available,false);
+    dirty_card(245,29,mqtt_clear_confirm?"Tap again to remove":"Remove saved broker",NULL,available,mqtt_clear_confirm);
+    if(dirty_changed(DIRTY_CARD+279,s->mqtt_busy?"cancel":"back",NULL,0))footer(s->mqtt_busy?"Cancel":NULL);
+}
+static const char *mqtt_mode(void){return mqtt_flags&PR_MQ_PRIVATE_CA?"TLS (private CA)":mqtt_flags&PR_MQ_TLS?"TLS (verified)":mqtt_flags&PR_MQ_CLEAR_AUTH?"TCP + cleartext login":"TCP (no login)";}
+static void mqtt_broker_draw(void){
+    list_card(75,35,"Host",mqtt_host[0]?mqtt_host:"Hostname or IPv4",true,false);
+    char port[16];snprintf(port,sizeof port,"Port: %s",mqtt_port[0]?mqtt_port:"unset");
+    list_card(114,29,port,NULL,true,false);
+    list_card(147,35,"Username",mqtt_user[0]?mqtt_user:"None",true,false);
+    list_card(186,35,"Password",mqtt_pass[0]?"Set (hidden)":"None",true,false);
+    list_card(225,29,mqtt_mode(),NULL,true,false);
+    txt(12,259,&font_small,mqtt_invalid?"Check fields / transport":"Re-enter login to replace",mqtt_invalid?RED:MUTED,BG);
+    footer("Save");
+}
+static void mqtt_publish_draw(void){
+    list_card(79,44,"Topic",mqtt_topic[0]?mqtt_topic:"Enter exact topic",true,false);
+    list_card(128,44,"Payload",mqtt_payload[0]?mqtt_payload:"Empty message",true,false);
+    list_card(177,35,mqtt_qos?"QoS 1 - broker ACK":"QoS 0 - send only",NULL,true,false);
+    txt(12,229,&font_small,"Retain OFF. Publish sends once.",MUTED,BG);
+    txt(12,253,&font_small,mqtt_invalid?"Check topic / payload":"Use a harmless test topic.",mqtt_invalid?RED:MUTED,BG);
+    footer("Publish");
+}
+static void mqtt_edit_start(const diag_state_t *s,bool broker){
+    mqtt_draft_clear();mqtt_clear_confirm=false;mqtt_qos=1;mqtt_flags=0;
+    strcpy(mqtt_port,"1883");
+    if(broker&&s->mqtt.slot==mqtt_slot&&s->mqtt.meta_valid&&s->mqtt.present){
+        strcpy(mqtt_host,s->mqtt.host);
+        mqtt_flags=s->mqtt.flags;
+        snprintf(mqtt_port,sizeof mqtt_port,"%u",s->mqtt.port);
+    }
+    diag_ui_open(broker?UI_MQTT_BROKER:UI_MQTT_PUBLISH,s);
+}
+bool diag_ui_mqtt_take(pr_mqtt_request_t *r){
+    bool valid=false;
+    if(mqtt_kind==PR_MQ_BROKER){
+        unsigned port=0;bool digits=mqtt_port[0]!=0;
+        for(unsigned i=0;mqtt_port[i];++i){
+            if(mqtt_port[i]<'0'||mqtt_port[i]>'9'){digits=false;break;}
+            port=port*10u+(unsigned)(mqtt_port[i]-'0');
+        }
+        valid=digits&&pr_mqtt_build_broker(r,mqtt_slot,mqtt_flags,port,mqtt_host,mqtt_user,mqtt_pass);
+    }else if(mqtt_kind==PR_MQ_PUBLISH){
+        valid=pr_mqtt_build_publish(r,mqtt_slot,mqtt_qos,false,mqtt_topic,(const uint8_t *)mqtt_payload,strlen(mqtt_payload));
+    }else if(mqtt_kind==PR_MQ_INFO||mqtt_kind==PR_MQ_CLEAR){
+        pr_mqtt_wipe(r,sizeof *r);r->kind=mqtt_kind;r->slot=mqtt_slot;valid=true;
+    }
+    mqtt_kind=0;mqtt_invalid=!valid;
+    if(valid)mqtt_draft_clear();
+    return valid;
+}
+void diag_ui_mqtt_result(const diag_state_t *s,bool started){
+    if(started)diag_ui_open(UI_MQTT,s);
+    else if(mqtt_page(page))diag_ui_open(page,s);
 }
 static void row_status(unsigned y,const char *label,const char *value,uint16_t color) {
     if((page==UI_WIRELESS||page==UI_SYSTEM||page==UI_WIFI_INFO||page==UI_POWER||page==UI_USB||page==UI_BATTERY_CAL)&&!dirty_changed(DIRTY_ROW+y,label,value,color))return;
@@ -630,20 +742,14 @@ void diag_ui_mark(uint16_t x,uint16_t y) {
     display_fill(x,y,1,1,WHITE);
 }
 static void touch_data(const diag_state_t *s) {
-    char a[42],b[42],c[42];
+    char position[42];
     display_fill(12,59,216,58,BG);
-    if(s->have_sample) {
-        snprintf(a,sizeof a,"Raw %u,%u   Points %u",(unsigned)s->sample.x,(unsigned)s->sample.y,(unsigned)s->sample.count);
-        if(s->mapped) snprintf(b,sizeof b,"Mapped %u,%u   %s",(unsigned)s->x,(unsigned)s->y,s->down?"DOWN":"UP");
-        else snprintf(b,sizeof b,"Outside bounds");
-    } else {
-        snprintf(a,sizeof a,"Tap or drag in the grid");
-        snprintf(b,sizeof b,"No sample yet");
-    }
-    snprintf(c,sizeof c,"IRQ %" PRIu32 "   Errors %" PRIu32,s->irq_count,s->errors);
-    txt(13,61,&font_small,a,WHITE,BG);
-    txt(13,79,&font_small,b,s->down?CYAN:MUTED,BG);
-    txt(13,97,&font_small,c,s->touch_ready?MUTED:RED,BG);
+    txt(13,61,&font_small,"Tap or drag in the grid",WHITE,BG);
+    if(s->have_sample&&s->mapped)
+        snprintf(position,sizeof position,"%u, %u  %s",(unsigned)s->x,(unsigned)s->y,s->down?"Pressed":"Released");
+    else snprintf(position,sizeof position,"%s",s->have_sample?"Outside bounds":"No touch yet");
+    txt(13,79,&font_small,position,s->down?CYAN:MUTED,BG);
+    txt(13,97,&font_small,s->touch_ready?"Touch online":"Touch unavailable",s->touch_ready?MUTED:RED,BG);
 }
 static void system_network(const diag_state_t *s){
     const prb_link_t *l=&s->wireless;
@@ -835,179 +941,17 @@ void diag_ui_power(const diag_state_t *s) {
     if(page==UI_BATTERY_CAL)battery_cal_data(b);
     shown_battery=*b; battery_cache_valid=true;
 }
-/* One IR receiver page. These are detected edge events, not sampled
- * voltage or a reconstructed carrier waveform. Both flags are displayed
- * without inventing their ordering. Graph retains the busiest burst. */
-#define RX_GRAPH_H 38u
-static uint16_t rx_graph_pixels[PR_RX_GRAPH*RX_GRAPH_H];
-static void rx_graph(const rx_probe_view_t *d){
-    const uint8_t *bins=d->detail_view?d->detail:d->graph;
-    display_fill(12,80,216,15,BG);
-    txt(12,80,&font_small,d->detail_view?"Peak burst / first 1 ms":"Peak burst / first 200 ms",MUTED,BG);
-    for(unsigned y=0;y<RX_GRAPH_H;++y)
-        for(unsigned x=0;x<PR_RX_GRAPH;++x){
-            uint8_t flags=bins[x];
-            bool top=y>=3u&&y<=13u&&(flags&PR_RX_RISE);
-            bool bottom=y>=23u&&y<=33u&&(flags&PR_RX_FALL);
-            rx_graph_pixels[y*PR_RX_GRAPH+x]=top?GREEN:bottom?CYAN:(y==18u||x%36u==0)?EDGE:PANEL;
-        }
-    display_pixels(12,95,PR_RX_GRAPH,RX_GRAPH_H,rx_graph_pixels);
-}
-static void rx_width_text(char *b,size_t size,uint32_t lo,uint32_t hi){
-    if(!lo)snprintf(b,size,"--");
-    else snprintf(b,size,"%lu / %lu",(unsigned long)lo,(unsigned long)hi);
-}
-static void rx_mode_button(bool loop,bool active){
-    const char *label=loop?"Monitor":"Loopback";
-    if(!dirty_changed(DIRTY_CARD+27,label,NULL,active))return;
-    box(162,28,68,27,active?EDGE:CYAN);box(163,29,66,25,PANEL);
-    centered(196,35,&font_small,label,active?MUTED:WHITE,PANEL);
-}
-static void loop_value(unsigned center,unsigned y,const char *value,uint16_t fg){
-    char fit[32];fit_text(fit,sizeof fit,value,&font_small,66);
-    centered(center,y,&font_small,fit,fg,PANEL);
-}
-static void loop_result_text(char *b,size_t n,const pr_loop_result_t *r,unsigned metric){
-    if(!r->bursts){snprintf(b,n,"--");return;}
-    switch(metric){
-        case 0:snprintf(b,n,"%lu%s",(unsigned long)r->mark.count,r->bursts<PR_LOOP_BURSTS?"*":"");break;
-        case 1:snprintf(b,n,"%lu/%lu",(unsigned long)r->mark.count,(unsigned long)r->ambient);break;
-        case 2:snprintf(b,n,"%lu/%lu",(unsigned long)r->mark.rise,(unsigned long)r->mark.fall);break;
-        case 3:snprintf(b,n,"%lu",(unsigned long)r->mark.merged);break;
-        case 4:rx_width_text(b,n,r->mark.low_min,r->mark.low_max);break;
-        case 5:rx_width_text(b,n,r->mark.high_min,r->mark.high_max);break;
-        case 6:snprintf(b,n,"%c %s",r->idle_high?'H':'L',r->input_ok?"OK":"CHK");break;
-        default:snprintf(b,n,"%u/%u",r->bursts,PR_LOOP_BURSTS);break;
-    }
-}
-static void loop_row(unsigned y,const char *label,const pr_loop_result_t *open,const pr_loop_result_t *cover,unsigned metric){
-    char av[32],bv[32],both[80];
-    loop_result_text(av,sizeof av,open,metric);loop_result_text(bv,sizeof bv,cover,metric);
-    snprintf(both,sizeof both,"%s|%s",av,bv);
-    uint16_t flags=(uint16_t)((open->bursts?1u:0u)|(cover->bursts?2u:0u)|
-        (open->mark.count?4u:0u)|(cover->mark.count?8u:0u));
-    if(!dirty_changed(DIRTY_ROW+y,label,both,flags))return;
-    display_fill(12,y,216,21,PANEL);
-    char fit[24];fit_text(fit,sizeof fit,label,&font_small,77);txt(18,y+4,&font_small,fit,MUTED,PANEL);
-    loop_value(123,y+4,av,open->bursts?(metric==0&&open->mark.count?GREEN:WHITE):MUTED);
-    loop_value(195,y+4,bv,cover->bursts?(metric==0&&cover->mark.count?AMBER:WHITE):MUTED);
-}
-static void loop_refresh(const diag_state_t *s){
-    const pr_loopback_t *l=&s->loop;
-    bool running=pr_loop_running(l),detail=l->detail<PR_LOOP_FREQ_COUNT;
-    char b[48];
-    rx_mode_button(true,s->rx_probe.active);
-    if(detail)snprintf(b,sizeof b,"%lu kHz / IRQ timing",(unsigned long)(pr_loop_hz(l->detail)/1000u));
-    else if(running)snprintf(b,sizeof b,"%s: %lu kHz / %u of 3",l->pass?"Cover":"Open",(unsigned long)(pr_loop_hz(l->index)/1000u),(unsigned)l->result[l->pass][l->index].bursts+1u);
-    else if(l->status==PR_LOOP_DONE)snprintf(b,sizeof b,"%s scan complete",l->pass?"Cover":"Open");
-    else if(l->status==PR_LOOP_STOPPED)snprintf(b,sizeof b,"Scan stopped - partial results");
-    else if(l->status==PR_LOOP_ERROR)snprintf(b,sizeof b,"TX or RX config error");
-    else snprintf(b,sizeof b,"Reflect TX toward receiver");
-    if(dirty_changed(DIRTY_TEXT+60,b,NULL,l->status)){
-        display_fill(12,59,216,17,BG);
-        txt(12,61,&font_small,b,l->status==PR_LOOP_ERROR?AMBER:CYAN,BG);
-    }
-    if(dirty_changed(DIRTY_TEXT+78,detail?"Detail":"Frequency",NULL,0)){
-        display_fill(12,78,216,14,BG);
-        txt(18,78,&font_small,detail?"Metric":"Carrier",MUTED,BG);
-        centered(123,78,&font_small,"Open",MUTED,BG);centered(195,78,&font_small,"Cover",MUTED,BG);
-    }
-    if(detail){
-        static const char *labels[]={"Mark/quiet","Rise/fall","Merged","Low us","High us","GP23 idle","Bursts"};
-        for(unsigned i=0;i<7u;++i)loop_row(92+i*22u,labels[i],&l->result[0][l->detail],&l->result[1][l->detail],i+1u);
-    }else{
-        for(unsigned i=0;i<PR_LOOP_FREQ_COUNT;++i){
-            snprintf(b,sizeof b,"%lu kHz",(unsigned long)(pr_loop_hz(i)/1000u));
-            loop_row(92+i*22u,b,&l->result[0][i],&l->result[1][i],0);
-        }
-        if(dirty_changed(DIRTY_TEXT+228,running?"Scanning":"Tap frequency",NULL,0)){
-            display_fill(12,225,216,17,BG);
-            txt(12,228,&font_small,running?"Short carrier bursts only":"IRQ records | * partial",MUTED,BG);
-        }
-    }
-    if(dirty_changed(DIRTY_CARD+251,detail?"Overview":running?"Stop":"Start passes",NULL,l->status)){
-        display_fill(10,249,220,29,BG);
-        if(detail||running){
-            box(10,251,220,27,CYAN);box(11,252,218,25,PANEL);
-            centered(120,257,&font_small,detail?"Overview":"Stop / freeze",WHITE,PANEL);
-        }else{
-            box(10,251,107,27,CYAN);box(11,252,105,25,PANEL);
-            box(123,251,107,27,CYAN);box(124,252,105,25,PANEL);
-            centered(63,257,&font_small,"Run open",WHITE,PANEL);
-            centered(176,257,&font_small,"Run covered",WHITE,PANEL);
-        }
-        footer(NULL);
-    }
-}
-void diag_ui_rx_probe(const diag_state_t *s){
-    if(page!=UI_IR)return;
-    if(s->loop_view){loop_refresh(s);return;}
-    rx_mode_button(false,s->rx_probe.active);
-    const rx_probe_view_t *d=&s->rx_probe,*old=&shown_rx;
-    bool full=!rx_probe_cache_valid,mode=d->detail_view!=old->detail_view;
-    char b[48];
-    if(full||d->phase!=old->phase||d->remaining_s!=old->remaining_s||d->active!=old->active){
-        uint16_t fg=CYAN;
-        switch(d->phase){
-            case PR_RX_SETTLING:snprintf(b,sizeof b,"Powering receiver...");break;
-            case PR_RX_WAIT:snprintf(b,sizeof b,"Monitor: %us - no edges",(unsigned)d->remaining_s);break;
-            case PR_RX_RECORD:snprintf(b,sizeof b,"Monitor: %us - activity",(unsigned)d->remaining_s);fg=GREEN;break;
-            case PR_RX_DONE:snprintf(b,sizeof b,"Frozen - activity latched");fg=GREEN;break;
-            case PR_RX_NO_EDGE:snprintf(b,sizeof b,"No edges in 60 s");fg=AMBER;break;
-            case PR_RX_STOPPED:snprintf(b,sizeof b,d->count?"Frozen - activity latched":"Stopped - no edges");fg=d->count?GREEN:MUTED;break;
-            default:snprintf(b,sizeof b,"Ready - tap Start");break;
-        }
-        display_fill(10,59,220,20,BG);txt(12,61,&font_small,b,fg,BG);
-    }
-    if(full||mode||memcmp(d->graph,old->graph,sizeof d->graph)||memcmp(d->detail,old->detail,sizeof d->detail))rx_graph(d);
-    if(d->detail_view){
-        if(full||mode||d->low_min!=old->low_min||d->low_max!=old->low_max){
-            rx_width_text(b,sizeof b,d->low_min,d->low_max);row_status(136,"Low us min/max",b,WHITE);
-        }
-        if(full||mode||d->high_min!=old->high_min||d->high_max!=old->high_max){
-            rx_width_text(b,sizeof b,d->high_min,d->high_max);row_status(160,"High us min/max",b,WHITE);
-        }
-        if(full||mode||d->peak_count!=old->peak_count||d->stored!=old->stored){
-            snprintf(b,sizeof b,"%lu / %lu",(unsigned long)d->peak_count,(unsigned long)d->stored);
-            row_status(184,"Peak / stored",b,d->stored<d->peak_count?AMBER:WHITE);
-        }
-    }else{
-        if(full||mode||d->rise!=old->rise||d->fall!=old->fall){
-            snprintf(b,sizeof b,"%lu / %lu",(unsigned long)d->rise,(unsigned long)d->fall);
-            row_status(136,"Rise / fall",b,d->count?GREEN:MUTED);
-        }
-        if(full||mode||d->bursts!=old->bursts||d->peak_count!=old->peak_count){
-            snprintf(b,sizeof b,"%lu / %lu",(unsigned long)d->bursts,(unsigned long)d->peak_count);
-            row_status(160,"Bursts / peak",b,d->count?GREEN:MUTED);
-        }
-        if(full||mode||d->startup_edges!=old->startup_edges||d->initial_high!=old->initial_high||d->armed_high!=old->armed_high||d->armed_known!=old->armed_known||d->phase!=old->phase){
-            if(d->phase==PR_RX_IDLE)snprintf(b,sizeof b,"--");
-            else snprintf(b,sizeof b,"%c / %c (%lu)",d->initial_high?'H':'L',d->armed_known?(d->armed_high?'H':'L'):'?',(unsigned long)d->startup_edges);
-            row_status(184,"Off / arm (edges)",b,WHITE);
-        }
-    }
-    if(full||d->high!=old->high||d->en!=old->en||d->input_ok!=old->input_ok||d->active!=old->active||d->phase!=old->phase){
-        if(d->phase==PR_RX_IDLE)snprintf(b,sizeof b,"--");
-        else snprintf(b,sizeof b,"%s / %c %s",d->en?"ON":"OFF",d->high?'H':'L',d->input_ok?"OK":"CHECK");
-        row_status(208,d->active?"RX EN / GP23":"RX off / last GP23",b,d->input_ok?WHITE:AMBER);
-    }
-    if(full||mode||d->coalesced!=old->coalesced||d->startup_edges!=old->startup_edges){
-        display_fill(12,234,216,15,BG);
-        snprintf(b,sizeof b,"Merged %lu | Start %lu",(unsigned long)d->coalesced,(unsigned long)d->startup_edges);
-        txt(12,234,&font_small,b,d->coalesced?AMBER:MUTED,BG);
-    }
-    if(full||d->phase!=old->phase||d->active!=old->active||mode||(!d->count)!=(!old->count)){
-        box(10,251,130,27,CYAN);box(11,252,128,25,PANEL);
-        centered(75,257,&font_small,d->active?"Stop / freeze":d->phase!=PR_RX_IDLE?"Restart":"Start monitor",WHITE,PANEL);
-        bool detail=d->count!=0;
-        box(145,251,85,27,detail?CYAN:EDGE);box(146,252,83,25,PANEL);
-        centered(187,257,&font_small,d->detail_view?"Overview":"Detail",detail?WHITE:MUTED,PANEL);
-        footer(NULL);
-    }
-    shown_rx=*d;rx_probe_cache_valid=true;
-}
-/* Preserve normal Studio replay on the USB page; it does not capture RX. */
+/* Basic transmitter check and normal Studio replay. */
 void diag_ui_studio_replay(const diag_state_t *s){
+    if(page==UI_IR){
+        const char *status=s->ir_test_status==IR_TX_TEST_SENT?"Burst sent":
+            s->ir_test_status==IR_TX_COOLDOWN?"Busy - retry":s->ir_test_status==IR_TX_ERROR?"Send failed":"Ready";
+        list_card(79,45,"Test transmitter","38 kHz carrier burst",true,false);
+        row_status(129,"Test",status,s->ir_test_status==IR_TX_TEST_SENT?GREEN:WHITE);
+        list_card(162,40,"Replay Studio command",s->studio_tx_status==IR_REPLAY_SENT?"Last command sent":s->studio_tx_status==IR_TX_COOLDOWN?"Wait briefly":s->studio_tx_status==IR_TX_ERROR?"Send failed":NULL,s->studio_code_valid,false);
+        list_card(220,40,"IR Blaster",NULL,true,false);
+        return;
+    }
     if(page!=UI_USB)return;
     const char *label=s->studio_tx_status==IR_REPLAY_SENT?"Last command sent":s->studio_tx_status==IR_TX_COOLDOWN?"Wait briefly":s->studio_tx_status==IR_TX_ERROR?"Command rejected":"No Studio command yet";
     list_card(246,30,"Replay Studio command",NULL,s->studio_code_valid,false);
@@ -1374,10 +1318,11 @@ static void bluetooth_body(const diag_state_t *s){
             txt(12,141,&font_small,"Pair again to reconnect.",MUTED,BG);
             action_pair(245,"Cancel","Forget");footer(NULL);return;
         }
-        const char *msg=l->bond_error==1?"Bridge v1 required":l->bond_error==2?"Stop BLE first":l->bond_error==3?"Link unavailable":l->bond_error==4?"Command rejected":!l->bond_valid?"Refresh saved devices":!l->bond_count?"No saved devices":"Select a saved device";
+        const char *msg=l->bond_error==1?"Bridge v1 required":l->bond_error==2?"Stop BLE first":l->bond_error==3?"Link unavailable":l->bond_error==4?"Command rejected":l->bond_error==5?"Profile storage full":l->bond_error==6?"Busy; try again":l->bond_error==7?"Cannot create profile":!l->bond_valid?"Refresh saved devices":!l->bond_count?"No saved devices":"Select a saved device";
         txt(12,108,&font_small,msg,l->bond_error?RED:WHITE,BG);
         unsigned pages=(l->bond_count+2u)/3u;
         if(bt_bond_page>=pages)bt_bond_page=0;
+        if(l->bond_valid&&bt_bond_selected<l->bond_count){box(10,125,136,21,PANEL);centered(78,128,&font_small,"Create HID remote",CYAN,PANEL);}
         if(pages>1){box(153,125,77,21,PANEL);centered(191,128,&font_small,"Next",CYAN,PANEL);}
         if(l->bond_valid)for(unsigned i=0;i<3;i++){
             unsigned idx=bt_bond_page*3u+i;if(idx>=l->bond_count)break;
@@ -1391,7 +1336,7 @@ static void bluetooth_body(const diag_state_t *s){
         if(l->bond_valid&&bt_bond_selected<l->bond_count)action_pair(245,"Reconnect","Forget...");
     }else{
         bool busy=l->remote.ble==PRB_STARTING||l->remote.ble==PRB_SCANNING||l->remote.ble==PRB_ADVERTISING||l->remote.ble==PRB_CONNECTING||l->remote.ble==PRB_CONNECTED;
-        action_pair(79,"Scan devices","Advertise");
+        action_pair(79,"Scan devices","Pair PicoRem");
         const char *status=!l->enabled?"Ready":!l->online?"Waking ESP32...":!(l->remote.caps&PRB_CAP_MENUS)?"Update bridge":bridge_radio(l->remote.ble);
         txt(12,108,&font_small,status,WHITE,BG);
         if(!busy){box(153,104,77,21,PANEL);centered(191,107,&font_small,"Saved",CYAN,PANEL);}
@@ -1427,55 +1372,23 @@ static void dirty_pair(unsigned y,const char *left,const char *right){
 static void dirty_footer(const char *right){
     if(dirty_changed(DIRTY_FOOTER,right,NULL,0))footer(right);
 }
-static const char *bridge_op(uint8_t op){
-    switch(op){
-        case PRB_HELLO:return "Link";
-        case PRB_POWER:return "Power";
-        case PRB_WIFI_SCAN:return "WiFi scan";
-        case PRB_WIFI_OFF:return "WiFi off";
-        case PRB_BLE_SCAN:return "BLE scan";
-        case PRB_BLE_OFF:return "BLE off";
-        case PRB_BLE_ADV:return "BLE adv";
-        case PRB_RGB:return "RGB";
-        case PRB_WIFI_CONNECT:return "WiFi join";
-        case PRB_BLE_CONNECT:return "BLE join";
-        default:return "Command";
-    }
-}
 static void wireless_draw(const diag_state_t *s){
     const prb_link_t *l=&s->wireless;
     const prb_status_t *r=&l->remote;
     char b[48];
-    snprintf(b,sizeof b,"%lu %s",(unsigned long)prb_current_baud(l),l->modem?"modem":"baud");
-    row_status(79,"UART bridge",!l->enabled?"Disabled":l->sleeping?"Sleep armed":prb_baud_busy(l)?"Negotiating":l->timed_out?"No reply":l->online?b:"Waking / probe",
+    row_status(79,"Bridge",!l->enabled?"Disabled":l->sleeping?"Sleeping":prb_baud_busy(l)?"Connecting":l->timed_out?"No reply":l->online?"Online":"Connecting",
         l->online&&!prb_baud_busy(l)?GREEN:l->timed_out?RED:MUTED);
     if(l->online){
-        row_status(104,"Power",l->sleeping?"Light sleep req":r->power==PRB_ACTIVE?"Active":"Standby",r->power?CYAN:GREEN);
-        snprintf(b,sizeof b,"%s / %u",bridge_radio(r->wifi),(unsigned)r->aps);
-        row_status(129,"Wi-Fi APs",b,r->wifi==PRB_ERROR?RED:WHITE);
-        snprintf(b,sizeof b,"%s / %u",bridge_radio(r->ble),(unsigned)r->peers);
-        row_status(154,"BLE reports",b,r->ble==PRB_ERROR?RED:WHITE);
-        if(l->uart_errors)snprintf(b,sizeof b,"UART errors: %lu",(unsigned long)l->uart_errors);
-        else if(l->rx_overruns||l->link_timeouts)snprintf(b,sizeof b,"RX drop:%lu  timeout:%lu",(unsigned long)l->rx_overruns,(unsigned long)l->link_timeouts);
-        else if(l->baud_failures)snprintf(b,sizeof b,"Baud fallbacks: %lu",(unsigned long)l->baud_failures);
-        else if(l->local_notice==1)snprintf(b,sizeof b,"Busy - action not queued");
-        else if(l->local_notice==2)snprintf(b,sizeof b,"UART timeout - relink");
-        else if(l->queued_op)snprintf(b,sizeof b,"Queued: %s",bridge_op(l->queued_op));
-        else if(l->detail.lan_seconds&&l->tcp_roundtrips)snprintf(b,sizeof b,"TCP %uB | RTT %lums",
-            (unsigned)(prb_bulk_supported(l)?PRB_BULK_BLOCK:PRB_TCP_TX_MAX),(unsigned long)((l->tcp_avg_q8+128u)/256u));
-        else if(l->pending&&l->op!=PRB_INFO&&l->op!=PRB_STATUS)snprintf(b,sizeof b,"Sending: %s",bridge_op(l->op));
-        else if(l->reply_len>=PRB_STATUS_SIZE&&l->reply_data[0]!=PRB_OK)
-            snprintf(b,sizeof b,"%s E%u:%08" PRIX32,bridge_op(l->reply_op),l->reply_data[0],prb_u32(l->reply_data+10));
-        else if(r->error&&(r->wifi==PRB_ERROR||r->ble==PRB_ERROR))snprintf(b,sizeof b,"Radio error: %08" PRIX32,r->error);
-        else if(l->detail.lan_seconds)snprintf(b,sizeof b,"TCP block: %u bytes",(unsigned)(prb_bulk_supported(l)?PRB_BULK_BLOCK:PRB_TCP_TX_MAX));
-        else if(l->reply_len>=PRB_STATUS_SIZE)
-            snprintf(b,sizeof b,"%s ACK | RGB %s",bridge_op(l->reply_op),!(r->caps&PRB_CAP_RGB)?"N/A":r->rgb?"On":"Off");
-        else snprintf(b,sizeof b,"UART RX:%" PRIu32,l->rx_bytes);
+        row_status(104,"Power",l->sleeping?"Light sleep":r->power==PRB_ACTIVE?"Active":"Standby",r->power?CYAN:GREEN);
+        row_status(129,"Wi-Fi",bridge_radio(r->wifi),r->wifi==PRB_ERROR?RED:WHITE);
+        row_status(154,"Bluetooth",bridge_radio(r->ble),r->ble==PRB_ERROR?RED:WHITE);
+        snprintf(b,sizeof b,"%s",l->local_notice==1?"Busy - retry":l->local_notice==2?"No reply - relink":
+            l->queued_op||l->pending?"Working":r->wifi==PRB_ERROR||r->ble==PRB_ERROR?"Radio error":"Ready");
     }else{
         row_status(104,"Power","Unknown",MUTED);
-        row_status(129,"Wi-Fi APs","--",MUTED);
-        row_status(154,"BLE reports","--",MUTED);
-        snprintf(b,sizeof b,"%s",l->enabled?"Waiting for ESP32":"Power module first");
+        row_status(129,"Wi-Fi","--",MUTED);
+        row_status(154,"Bluetooth","--",MUTED);
+        snprintf(b,sizeof b,"%s",l->enabled?"Waiting for ESP32":"Link module first");
     }
     dirty_text(179,19,&font_small,b,MUTED);
     dirty_pair(200,l->closing||l->close_requested?"Closing":l->enabled?"Unlink":"Link",l->sleeping?"Wake":l->online&&r->power==PRB_ACTIVE?"Standby":"Activate");
@@ -1726,6 +1639,9 @@ static void blaster_draw(const diag_state_t *s){
     blaster_refresh(s);
 }
 void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
+    if((page==UI_MQTT_BROKER||page==UI_MQTT_PUBLISH||(page==UI_OSK&&osk_mqtt()))&&
+       dest!=page&&dest!=UI_MQTT_BROKER&&dest!=UI_MQTT_PUBLISH&&dest!=UI_OSK)mqtt_draft_clear();
+    if(dest==UI_MQTT&&page!=UI_MQTT)mqtt_clear_confirm=false;
     memset(dirty_regions,0,sizeof dirty_regions);bt_view_valid=false;
     touch_outline_active=false;
     preview_pressed=PDP4_HIT_NONE;
@@ -1754,7 +1670,6 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
     if(dest==UI_PROFILE&&page!=UI_PROFILE&&page!=UI_OSK){profile_page=0;profile_all=false;profile_category=PDP_GROUP_ALL;command_query[0]=0;}
     if(dest!=page&&(dest==UI_DEVICES||dest==UI_ACTIVITIES)&&page!=UI_OSK&&page!=UI_PROFILE_MANAGE&&page!=UI_PROFILE_REMOVE){library_page=0;library_manage=false;library_query[0]=0;}
     page=dest;
-    rx_probe_cache_valid=false;
     display_fill(0,0,240,320,BG);
     status(s); shown_battery=s->battery; battery_cache_valid=true;
     char str[45];
@@ -1849,10 +1764,17 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             notice_at(s,263);footer("Save now");break;
         case UI_CONNECTIONS:
             nested_heading("Connections",NULL);
-            list_card(79,51,"Bluetooth","Pair and manage devices",true,false);
-            list_card(136,51,"Wi-Fi","Configure from Studio",true,false);
-            list_card(193,51,"System information","Network address and status",true,false);
+            list_card(79,40,"Bluetooth","Pair and manage devices",true,false);
+            list_card(130,40,"Wi-Fi","Configure from Studio",true,false);
+            list_card(180,40,"System information","Network address and status",true,false);
+            list_card(230,40,"MQTT","Broker and test publish",true,false);
             footer(NULL);break;
+        case UI_MQTT:
+            nested_heading("MQTT","Local network automation");mqtt_home_draw(s);break;
+        case UI_MQTT_BROKER:
+            nested_heading("Replace broker",NULL);mqtt_broker_draw();break;
+        case UI_MQTT_PUBLISH:
+            nested_heading("Test publish",NULL);mqtt_publish_draw();break;
         case UI_WIFI_INFO:
             nested_heading("Wi-Fi","Saved network / on demand");wifi_info_draw(s);footer(NULL);break;
         case UI_UPDATE:
@@ -1873,7 +1795,7 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             list_card(112,30,"Touchscreen",NULL,true,false);
             list_card(145,30,"Key matrix",NULL,true,false);
             list_card(178,30,"Battery / USB",NULL,true,false);
-            list_card(211,30,"IR diagnostics",NULL,true,false);
+            list_card(211,30,"IR transmitter",NULL,true,false);
             list_card(244,30,"Wireless bridge",NULL,true,false);
             footer("Preview"); break;
         case UI_LAYOUT_PREVIEW:
@@ -1881,29 +1803,24 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
         case UI_PROFILE:
             diag_ui_profile_refresh(s,false);break;
         case UI_IR:
-            if(s->loop_view)txt(12,33,&font_label,"IR loopback",WHITE,BG);
-            else heading("IR monitor",NULL);
-            diag_ui_rx_probe(s);break;
+            heading("IR transmitter",NULL);diag_ui_studio_replay(s);footer(NULL);break;
         case UI_TOUCH:
             heading("Touch test",NULL); touch_data(s); touch_grid(); footer("Clear"); break;
         case UI_MATRIX:
-            heading("Key matrix","Rows GP8-11 / Cols GP12-15");
+            heading("Key matrix","Press and release each key");
             for(unsigned i=0;i<16;++i) key_cell(i,&s->keys);
             matrix_summary(s);
             shown_stable=s->keys.stable; shown_tested=s->keys.tested; shown_released=s->keys.released;
             footer("Reset"); break;
         case UI_DISPLAY:
-            heading("Display","Panel diagnostics");
+            heading("Display","Hardware check");
             list_card(83,44,"Color pattern","Tap screen to return",true,false);
             list_card(132,39,"Brightness",NULL,true,false);
-            char bus[48];snprintf(bus,sizeof bus,"SPI %u.%u MHz / I2C %u kHz",
-                display_bus_hz()/1000000u,(display_bus_hz()/100000u)%10u,touch_bus_hz()/1000u);
-            list_card(179,44,display_safe_bus()?"Compatibility mode":"Fast display",bus,true,false);
-            txt(12,239,&font_small,"Tap mode to switch display speed",MUTED,BG);
+            list_card(179,44,display_safe_bus()?"Compatibility mode":"Fast display",NULL,true,false);
             footer(NULL); break;
         case UI_IR_BLASTER: blaster_draw(s);break;
         case UI_SYSTEM:
-            nested_heading("System info","PicoRem RC2 / 0.20.2");
+            nested_heading("System info","PicoRem RC2 / 0.22.1");
             system_data(s);
             system_network(s);
             list_card(250,29,"Retry touch probe",NULL,true,false);
@@ -1955,6 +1872,7 @@ void diag_ui_status(const diag_state_t *s) {
         system_network(s);
     }
     if(page==UI_WIFI_INFO&&wifi_view_changed(s))wifi_info_draw(s);
+    if(page==UI_MQTT)mqtt_home_draw(s);
     if(page==UI_UPDATE)update_info_draw(s);
     if(page==UI_STORAGE){pr_storage_view_t current=storage_summary(s);if(memcmp(&current,&storage_cache,sizeof current))storage_draw(s);}
 }
@@ -1977,7 +1895,8 @@ static ui_page_t parent_page(ui_page_t p){
         case UI_DIAGNOSTICS:return UI_MENU_MORE;
         case UI_ACTIVITY_CHOICE:return UI_ACTIVITIES;
         case UI_DEVICES:case UI_ACTIVITIES:return UI_HOME;
-        case UI_BLUETOOTH:case UI_WIFI_INFO:return UI_CONNECTIONS;
+        case UI_BLUETOOTH:case UI_WIFI_INFO:case UI_MQTT:return UI_CONNECTIONS;
+        case UI_MQTT_BROKER:case UI_MQTT_PUBLISH:return UI_MQTT;
         case UI_UPDATE:return UI_WIFI_INFO;
         case UI_THEME:case UI_WALLPAPER:return UI_APPEARANCE;
         case UI_PREF_RESET:case UI_BUTTON_MAP:case UI_STORAGE:case UI_USB:return UI_MENU_MORE;
@@ -1987,7 +1906,7 @@ static ui_page_t parent_page(ui_page_t p){
         case UI_WIRELESS:return UI_DIAGNOSTICS;
         case UI_BRIGHTNESS:return brightness_return;
         case UI_POWER_SETTINGS:return UI_POWER_MENU;
-        case UI_IR:return ir_return;
+        case UI_IR:return UI_DIAGNOSTICS;
         case UI_TOUCH:case UI_MATRIX:case UI_DISPLAY:return UI_DIAGNOSTICS;
         case UI_ADD_DEVICE:return UI_DEVICES;
         case UI_PROFILE_REMOVE:return UI_PROFILE_MANAGE;
@@ -2010,10 +1929,57 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
     /* One local tap opens the service screen. The separate Start button
      * is still required to transmit; the old version-label shortcut stays. */
     if(page==UI_SYSTEM&&(in(x,y,12,60,216,16)||(x>=120&&y>=282)))return UI_ACTION_BLASTER_OPEN;
+    if(mqtt_page(page)){
+        const bool back=(y>=282&&x<120)||(x<41&&y>=24&&y<65);
+        if(s->mqtt_busy){
+            if(page==UI_MQTT&&y>=282&&x>=120)return UI_ACTION_MQTT_CANCEL;
+            return UI_ACTION_NONE;
+        }
+        if(back){diag_ui_open(page==UI_MQTT?UI_CONNECTIONS:UI_MQTT,s);return UI_ACTION_NONE;}
+        if(s->wireless.studio_owner)return UI_ACTION_NONE;
+        if(page==UI_MQTT){
+            if(!in(x,y,10,245,220,29)&&mqtt_clear_confirm){mqtt_clear_confirm=false;mqtt_home_draw(s);}
+            if(in(x,y,10,75,220,32)){mqtt_slot=(mqtt_slot+1u)%PR_MQ_SLOTS;mqtt_clear_confirm=false;mqtt_home_draw(s);}
+            else if(in(x,y,10,149,220,29)){mqtt_kind=PR_MQ_INFO;mqtt_clear_confirm=false;return UI_ACTION_MQTT_REQUEST;}
+            else if(in(x,y,10,181,220,29))mqtt_edit_start(s,true);
+            else if(in(x,y,10,213,220,29))mqtt_edit_start(s,false);
+            else if(in(x,y,10,245,220,29)){
+                if(mqtt_clear_confirm){mqtt_kind=PR_MQ_CLEAR;mqtt_clear_confirm=false;return UI_ACTION_MQTT_REQUEST;}
+                mqtt_clear_confirm=true;mqtt_home_draw(s);
+            }
+        }else if(page==UI_MQTT_BROKER){
+            if(y>=282&&x>=120){mqtt_kind=PR_MQ_BROKER;return UI_ACTION_MQTT_REQUEST;}
+            if(in(x,y,10,75,220,35))osk_start(OSK_MQ_HOST,mqtt_host,page,s);
+            else if(in(x,y,10,114,220,29))osk_start(OSK_MQ_PORT,mqtt_port,page,s);
+            else if(in(x,y,10,147,220,35))osk_start(OSK_MQ_USER,mqtt_user,page,s);
+            else if(in(x,y,10,186,220,35))osk_start(OSK_MQ_PASS,mqtt_pass,page,s);
+            else if(in(x,y,10,225,220,29)){
+                mqtt_flags=mqtt_flags==0?PR_MQ_TLS:mqtt_flags==PR_MQ_TLS?(PR_MQ_TLS|PR_MQ_PRIVATE_CA):mqtt_flags==(PR_MQ_TLS|PR_MQ_PRIVATE_CA)?PR_MQ_CLEAR_AUTH:0;
+                if(!strcmp(mqtt_port,"1883")||!strcmp(mqtt_port,"8883"))strcpy(mqtt_port,mqtt_flags&PR_MQ_TLS?"8883":"1883");
+                mqtt_invalid=false;diag_ui_open(page,s);
+            }
+        }else{
+            if(y>=282&&x>=120){mqtt_kind=PR_MQ_PUBLISH;return UI_ACTION_MQTT_REQUEST;}
+            if(in(x,y,10,79,220,44))osk_start(OSK_MQ_TOPIC,mqtt_topic,page,s);
+            else if(in(x,y,10,128,220,44))osk_start(OSK_MQ_PAYLOAD,mqtt_payload,page,s);
+            else if(in(x,y,10,177,220,35)){mqtt_qos^=1;diag_ui_open(page,s);}
+        }
+        return UI_ACTION_NONE;
+    }
     if(page==UI_OSK){
         unsigned previous_mode=keyboard.mode;bool previous_shift=keyboard.shift;
-        if((y>=282&&x<120)||(x<41&&y>=24&&y<65)){diag_ui_open(keyboard_return,s);return UI_ACTION_NONE;}
+        if((y>=282&&x<120)||(x<41&&y>=24&&y<65)){
+            if(osk_mqtt())pr_mqtt_wipe(&keyboard,sizeof keyboard);
+            diag_ui_open(keyboard_return,s);return UI_ACTION_NONE;
+        }
         if(y>=282&&x>=120){
+            if(osk_mqtt()){
+                char *fields[]={mqtt_host,mqtt_port,mqtt_user,mqtt_pass,mqtt_topic,mqtt_payload};
+                char *field=fields[keyboard_purpose-OSK_MQ_HOST];
+                if(keyboard_purpose==OSK_MQ_PASS)pr_mqtt_wipe(field,sizeof mqtt_pass);
+                strcpy(field,keyboard.text);pr_mqtt_wipe(&keyboard,sizeof keyboard);
+                mqtt_invalid=false;diag_ui_open(keyboard_return,s);return UI_ACTION_NONE;
+            }
             pr_osk_trim(&keyboard);
             if(keyboard_purpose==OSK_RENAME){
                 if(keyboard.text[0]&&!s->profile_uploading)return UI_ACTION_PROFILE_RENAME;
@@ -2031,9 +1997,9 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
             }
         }
         if(!changed){
-            if(in(x,y,5,200,33,36)){if(keyboard.mode==PR_OSK_SYMBOLS)keyboard.mode=PR_OSK_ALPHA;else keyboard.shift=!keyboard.shift;changed=true;}
+            if(in(x,y,5,200,33,36)){if(keyboard.mode!=PR_OSK_ALPHA)keyboard.mode=PR_OSK_ALPHA;else keyboard.shift=!keyboard.shift;changed=true;}
             else if(in(x,y,202,200,33,36)){pr_osk_backspace(&keyboard);changed=true;}
-            else if(in(x,y,5,240,42,36)){keyboard.mode=keyboard.mode==PR_OSK_ALPHA?PR_OSK_SYMBOLS:PR_OSK_ALPHA;keyboard.shift=false;changed=true;}
+            else if(in(x,y,5,240,42,36)){keyboard.mode=keyboard.mode==PR_OSK_ALPHA?PR_OSK_SYMBOLS:keyboard.mode==PR_OSK_SYMBOLS&&osk_mqtt()?PR_OSK_MORE:PR_OSK_ALPHA;keyboard.shift=false;changed=true;}
             else if(in(x,y,49,240,30,36)){pr_osk_move(&keyboard,false);changed=true;}
             else if(in(x,y,81,240,78,36)){pr_osk_insert(&keyboard,' ');changed=true;}
             else if(in(x,y,161,240,30,36)){pr_osk_move(&keyboard,true);changed=true;}
@@ -2061,7 +2027,7 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
             if(!s->profile_uploading&&!s->activity_running&&!s->profile_radio_busy)diag_ui_open(UI_LAYOUT_PREVIEW,s);
             return UI_ACTION_NONE;
         }
-        if(page==UI_IR)return x<120?UI_ACTION_IR_PROBE_BACK:UI_ACTION_NONE;
+        if(page==UI_IR){if(x<120)diag_ui_open(UI_DIAGNOSTICS,s);return UI_ACTION_NONE;}
         if(page==UI_ADD_DEVICE||page==UI_PROFILE_REMOVE){diag_ui_open(parent_page(page),s);return UI_ACTION_NONE;}
         if(page==UI_WIRELESS&&x>=120){
             
@@ -2152,9 +2118,10 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
         else if(in(x,y,10,169,220,41)&&s->cpu.available)return UI_ACTION_CPU_TOGGLE;
         else if(in(x,y,10,214,220,41))return UI_ACTION_POLICY_SLEEP;
     } else if(page==UI_CONNECTIONS){
-        if(in(x,y,10,79,220,51)){bt_page=0;bt_saved=false;bt_forget_confirm=false;diag_ui_open(UI_BLUETOOTH,s);}
-        else if(in(x,y,10,136,220,51))diag_ui_open(UI_WIFI_INFO,s);
-        else if(in(x,y,10,193,220,51)){system_return=UI_CONNECTIONS;diag_ui_open(UI_SYSTEM,s);}
+        if(in(x,y,10,79,220,40)){bt_page=0;bt_saved=false;bt_forget_confirm=false;diag_ui_open(UI_BLUETOOTH,s);}
+        else if(in(x,y,10,130,220,40))diag_ui_open(UI_WIFI_INFO,s);
+        else if(in(x,y,10,180,220,40)){system_return=UI_CONNECTIONS;diag_ui_open(UI_SYSTEM,s);}
+        else if(in(x,y,10,230,220,40))diag_ui_open(UI_MQTT,s);
     } else if(page==UI_WIFI_INFO){
         if(in(x,y,10,79,220,45)&&s->wifi_saved&&!s->wireless.studio_owner)return (wifi_lan_active(s)||wifi_joining(s))?UI_ACTION_LAN_STOP:UI_ACTION_LAN_START;
         if(in(x,y,10,153,220,45))return UI_ACTION_UPDATE_ARM;
@@ -2181,7 +2148,7 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
         else if(in(x,y,10,112,220,30))diag_ui_open(UI_TOUCH,s);
         else if(in(x,y,10,145,220,30))diag_ui_open(UI_MATRIX,s);
         else if(in(x,y,10,178,220,30)){power_return=UI_DIAGNOSTICS;diag_ui_open(UI_POWER,s);}
-        else if(in(x,y,10,211,220,30)){ir_return=UI_DIAGNOSTICS;diag_ui_open(UI_IR,s);}
+        else if(in(x,y,10,211,220,30)){diag_ui_open(UI_IR,s);}
         else if(in(x,y,10,244,220,30))diag_ui_open(UI_WIRELESS,s);
     } else if(page==UI_PROFILE) {
         if(in(x,y,0,24,40,45)){diag_ui_open(UI_HOME,s);return UI_ACTION_NONE;}
@@ -2198,24 +2165,9 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
             if(in(x,y,h->x,h->y,h->w,h->h)){profile_selected=h->index;return UI_ACTION_PROFILE_SEND;}
         }
     } else if(page==UI_IR){
-        if(!s->rx_probe.active&&in(x,y,162,28,68,27))return UI_ACTION_IR_LOOP_VIEW;
-        if(s->loop_view){
-            if(s->rx_probe.active){
-                if(in(x,y,10,251,220,27))return UI_ACTION_IR_PROBE_TOGGLE;
-            }else if(s->loop.detail<PR_LOOP_FREQ_COUNT){
-                if(in(x,y,10,251,220,27))return UI_ACTION_IR_LOOP_DETAIL;
-            }else{
-                if(in(x,y,10,251,107,27))return UI_ACTION_IR_LOOP_OPEN;
-                if(in(x,y,123,251,107,27))return UI_ACTION_IR_LOOP_COVER;
-                if(in(x,y,12,92,216,132)){
-                    unsigned i=(y-92u)/22u;
-                    if(s->loop.result[0][i].bursts||s->loop.result[1][i].bursts)return UI_ACTION_IR_LOOP_DETAIL;
-                }
-            }
-            return UI_ACTION_NONE;
-        }
-        if(in(x,y,10,251,130,27))return UI_ACTION_IR_PROBE_TOGGLE;
-        if(s->rx_probe.count&&(in(x,y,145,251,85,27)||in(x,y,12,95,216,38)))return UI_ACTION_RAW_DETAIL;
+        if(in(x,y,10,79,220,45))return UI_ACTION_IR_TX_TEST;
+        if(s->studio_code_valid&&in(x,y,10,162,220,40))return UI_ACTION_STUDIO_REPLAY;
+        if(in(x,y,10,220,220,40))return UI_ACTION_BLASTER_OPEN;
     } else if(page==UI_USB){
         if(in(x,y,10,185,220,40))return UI_ACTION_USB_MODE;
         if(s->studio_code_valid&&in(x,y,10,246,220,30))return UI_ACTION_STUDIO_REPLAY;
@@ -2252,6 +2204,7 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
                     unsigned idx=bt_bond_page*3u+i;if(idx<l->bond_count){bt_bond_selected=(uint8_t)idx;bluetooth_draw(s);}return UI_ACTION_NONE;
                 }
                 if(bt_bond_selected<l->bond_count){
+                    if(in(x,y,10,125,136,21)){bt_selected=bt_bond_selected;return UI_ACTION_BT_HID_CREATE;}
                     if(in(x,y,10,245,106,24)){bt_selected=bt_bond_selected;bt_saved=false;return UI_ACTION_BT_RECONNECT;}
                     if(in(x,y,124,245,106,24)){bt_forget_confirm=true;bluetooth_draw(s);return UI_ACTION_NONE;}
                 }
@@ -2353,7 +2306,7 @@ void diag_ui_splash(void) {
     centered(120,181,&font_brand,"PicoRem",fg,bg);
     centered(120,226,&font_small,"UNIVERSAL REMOTE",muted,bg);
     display_fill(104,250,32,2,iris);
-    centered(120,285,&font_small,"Darkone Customs",muted,bg);
+    centered(120,285,&font_small,"Darkone83",muted,bg);
     for(unsigned phase=1;phase<=5u;++phase){boot_art_frame(phase);display_flush();sleep_ms(36);}
     sleep_ms(120);
 }
