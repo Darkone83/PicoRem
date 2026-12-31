@@ -10,6 +10,7 @@
 #include "flash_layout.h"
 #include "display.h"
 #include "touch.h"
+#include "touch_reboot.h"
 #include "diag_ui.h"
 #include "ir_hw.h"
 #include "ir_blaster.h"
@@ -106,7 +107,42 @@ static ui_page_t blaster_return=UI_SYSTEM;
 static bool status_dirty=true, contact_blocked, brightness_drag, storage_dragging;
 static uint16_t storage_drag_y;
 static uint32_t storage_drag_at;
-static bool dormant_touch_guard;
+static bool dormant_touch_guard, touch_guard_after_reset,touch_poll_only;
+static bool touch_reboot_locked,touch_reboot_allowed;
+static void touch_wake_state(bool ready,uint32_t now);
+/* The fallback uses the same RP2040 watchdog trigger/reset-selection
+ * pattern as the existing updater, but never writes flash. */
+static bool touch_reboot_boot(void){
+#if defined(PICO_RP2040) && PICO_RP2040
+    uint32_t a=watchdog_hw->scratch[0],b=watchdog_hw->scratch[1];
+    touch_reboot_locked=pr_touch_reboot_marked(a,b);
+    if(pr_touch_reboot_pending(a,b)){
+        pr_touch_reboot_write(watchdog_hw->scratch,PR_TOUCH_REBOOT_LOCKED);
+        return true;
+    }
+#endif
+    return false;
+}
+static void touch_reboot_unlock(void){
+    if(!touch_reboot_locked)return;
+#if defined(PICO_RP2040) && PICO_RP2040
+    pr_touch_reboot_write(watchdog_hw->scratch,0);
+#endif
+    touch_reboot_locked=false;
+}
+static void touch_reboot_now(void){
+#if defined(PICO_RP2040) && PICO_RP2040
+    /* Caller has stopped all command/flash/radio work and parked core 1. */
+    (void)save_and_disable_interrupts();
+    watchdog_hw->ctrl=0;
+    pr_touch_reboot_write(watchdog_hw->scratch,PR_TOUCH_REBOOT_PENDING);
+    watchdog_hw->scratch[4]=0;
+    psm_hw->wdsel=PSM_WDSEL_BITS&~(PSM_WDSEL_ROSC_BITS|PSM_WDSEL_XOSC_BITS);
+    watchdog_hw->ctrl=WATCHDOG_CTRL_TRIGGER_BITS;
+    for(;;){__asm volatile("nop");}
+#endif
+}
+static pr_touch_recovery_t touch_recovery;
 static uint32_t dormant_touch_at;
 static uint32_t last_contact;
 static pr_touch_gesture_t control_gesture;
@@ -131,7 +167,7 @@ static void probe_flash(void) {
     physical_bytes=pr_jedec_capacity(jedec[0],jedec[1],jedec[2]);
 }
 static void report(void) {
-    puts("PicoRem RC2 r0.22.1");
+    puts("PicoRem RC2 r0.22.6");
     printf("Touch: %s | Flash: %s | Bridge: %s | Keys: %u/15\n",
            state.touch_ready?"Ready":"Unavailable",state.flash_ok?"Ready":"Unavailable",
            state.wireless.online?"Online":"Offline",key_passed(&state.keys));
@@ -240,6 +276,7 @@ static bool power_wake(uint32_t now,bool redraw){
     last_input=now;manual_sleep=false;deep_draining=false;dormant_fault=false;deep_retry_at=0;
     if(slept){
         dormant_touch_guard=state.touch_ready;contact_blocked=state.touch_ready;
+        touch_guard_after_reset=false;
         display_sleep(false);
         dormant_touch_at=now_ms();
         state.screen_stage=PR_POWER_ACTIVE;
@@ -313,6 +350,7 @@ static void power_tick(uint32_t now){
         bool held=state.down;
         state.down=false;control_gesture.active=false;pdp4_input_cancel(&layout_contact);brightness_drag=false;storage_dragging=false;
         contact_blocked=held;dormant_touch_guard=held;dormant_touch_at=now;
+        touch_guard_after_reset=false;
         touch_result_pending=false;touch_poll_cancel();
         display_sleep(true);
     }
@@ -1090,7 +1128,7 @@ static size_t lan_rpc(const uint8_t *buf,size_t n,uint8_t *out,uint32_t now){
 }
 static void lan_diagnostics(char *out,size_t n,uint32_t now){
     const prb_link_t *l=&state.wireless;
-    snprintf(out,n,"{\"System\":{\"firmware\":\"0.22.1\",\"transport_core\":1,\"uptime_ms\":%lu,\"flash_bytes\":%lu,\"flash_ok\":%s,\"jedec\":\"%02X %02X %02X\"},"
+    snprintf(out,n,"{\"System\":{\"firmware\":\"0.22.6\",\"transport_core\":1,\"uptime_ms\":%lu,\"flash_bytes\":%lu,\"flash_ok\":%s,\"jedec\":\"%02X %02X %02X\"},"
         "\"Power\":{\"battery_mv\":%u,\"battery_adc_valid\":%s,\"battery_estimate_valid\":%s,\"battery_percent\":%u,\"usb_power\":%s,\"brightness\":%u,\"screen_stage\":%u,\"power_state\":\"%s\",\"dormant_entries\":%lu,\"dormant_status\":%u,\"last_dormant_wake\":%u,\"idle_timeout_s\":%lu,\"idle_after_s\":%lu,\"light_sleep_after_s\":%lu,\"deep_sleep_after_s\":%lu},"
         "\"Input\":{\"touch_ready\":%s,\"touch_irq\":%lu,\"touch_errors\":%lu,\"key_raw_mask\":%u,\"key_stable_mask\":%u},"
         "\"IR\":{\"commands_sent\":%lu,\"raw_probe_active\":false,\"raw_rising_edges\":0,\"raw_falling_edges\":0},"
@@ -1264,16 +1302,31 @@ static void replay_splash(void) {
     diag_ui_splash();
     show_page(previous);
 }
+static void apply_display_orientation(void){
+    /* The contact selecting Rotation must not click an item under the
+     * newly flipped coordinates. Do not reset the touch controller. */
+    ++ui_epoch;control_gesture=(pr_touch_gesture_t){0};
+    pdp4_input_cancel(&layout_contact);brightness_drag=false;storage_dragging=false;
+    contact_blocked=state.down;state.have_sample=false;state.mapped=false;
+    touch_result_pending=false;touch_poll_cancel();
+    display_set_rotated(state.prefs.display_rotated);
+    state.transform=pr_touch_orientation(state.prefs.display_rotated);
+    touch_result_pending=false;
+    status_dirty=true;
+}
 static void probe_touch(void) {
     // Retry does not pulse reset: the LCD may share reset circuitry.
     state.touch_ready=touch_probe();
+    touch_recovery=(pr_touch_recovery_t){0};
+    touch_reboot_allowed=false;touch_poll_only=false;
+    touch_guard_after_reset=false;
     dormant_touch_guard=false;
-    state.down=false;
+    state.down=false;state.have_sample=false;state.mapped=false;
+    state.irq_count=touch_irq_count();touch_result_pending=false;touch_empty_reports=0;
     contact_blocked=false;brightness_drag=false;control_gesture.active=false;
     consecutive_io_errors=0;
     if (!state.touch_ready) ++state.errors;
-    printf("CST3530 I2C0 0x58: %s\n",
-           state.touch_ready?"register access OK":"no register response");
+    printf("CST3530 I2C0 0x58: %s\n",touch_check_text());
     status_dirty=true;
 }
 /* Preserve selection identity across a gesture: USB profile transfers may
@@ -1413,13 +1466,22 @@ static void profile_control_release(uint32_t now){
  * A still-held Sleep Now touch is suppressed until release; a fresh
  * touch in light sleep wakes the current page without activating a control. */
 static bool power_touch_sleep_step(touch_result_t result,uint32_t now,bool irq_high){
+    if(irq_high)touch_poll_only=false;
     if(dormant_touch_guard){
+        bool reset_guard=touch_guard_after_reset;
         if(result==TOUCH_POINT){
             dormant_touch_at=now;contact_blocked=true;
-        }else if((result==TOUCH_RELEASE||((uint32_t)(now-dormant_touch_at)>=140u&&
-                  result!=TOUCH_IO_ERROR&&result!=TOUCH_BAD_FRAME))&&irq_high){
-            dormant_touch_guard=false;contact_blocked=false;
+        }else if(pr_touch_guard_released(result,now-dormant_touch_at,
+                  touch_empty_reports,irq_high,reset_guard||touch_poll_only)){
+            if(pr_touch_poll_only_after_idle(reset_guard,irq_high)){
+                touch_poll_only=true;
+                puts("Touch wake INT low at idle; recovered polling enabled.");
+            }
+            dormant_touch_guard=false;contact_blocked=false;touch_guard_after_reset=false;
         }
+        /* Commissioning never creates a DOWN or gesture from a stale
+         * controller report, or holds the power timer awake indefinitely. */
+        if(reset_guard)return true;
     }
     if(state.screen_stage!=PR_POWER_LIGHT_SLEEP)return false;
     if(result==TOUCH_POINT&&!dormant_touch_guard){
@@ -1453,6 +1515,12 @@ static void blaster_tick(uint32_t now){
 }
 static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sample,uint32_t irq) {
     if(!state.touch_ready||!pr_power_touch_enabled(state.screen_stage))return;
+    /* A checksum-valid but impossible coordinate is also a bad report
+     * during dormant recovery. Keep ordinary cold-boot mapping unchanged. */
+    if(result==TOUCH_POINT&&touch_recovery.armed){
+        uint16_t x,y;
+        if(!touch_map(sample,state.transform,&x,&y))result=TOUCH_BAD_FRAME;
+    }
     if (irq!=state.irq_count) {
         state.irq_count=irq;
         status_dirty=true;
@@ -1463,17 +1531,18 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
         control_gesture.invalid=true;layout_contact.invalid=true;diag_ui_touch_feedback(0,0,false);
         ++state.errors;
         status_dirty=true;
-        if (result==TOUCH_IO_ERROR && ++consecutive_io_errors>=8u) {
-            state.touch_ready=false;
-            state.down=false;dormant_touch_guard=false;
-            contact_blocked=false;brightness_drag=false;
-            puts("Touch I2C failed repeatedly; send t to retry.");
-            return;
-        }
-        if (result==TOUCH_BAD_FRAME) {
-            consecutive_io_errors=0;
-
-        }
+        if(pr_touch_failure_counted(result,touch_recovery.armed)){
+            if(++consecutive_io_errors>=8u){
+                touch_wake_state(false,now);
+                if(!radio_route.active&&!ir_hw_owned(&ir_hardware,PR_IR_OWNER_KEY))
+                    pr_key_drop_touch_repeat(&key_repeat);
+                if(touch_recovery.armed){
+                    touch_recovery.due=now+250u;
+                    puts("Touch report failures; scheduling bounded wake recovery.");
+                }else puts("Touch I2C failed repeatedly; send t to retry.");
+                return;
+            }
+        }else consecutive_io_errors=0;
     } else {
         consecutive_io_errors=0;
     }
@@ -1482,10 +1551,11 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
         // Acknowledging a report may leave no new frame between updates;
         // treat sustained report silence (not a single empty read) as UP.
         bool irq_high=gpio_get(19);
+        bool released=pr_touch_release_recovered(result,now-last_contact,touch_empty_reports,irq_high,touch_poll_only);
         bool cancelled=state.down&&((uint32_t)(now-last_contact)>=200u)&&
-            ((result==TOUCH_NONE&&touch_empty_reports>=2u&&!irq_high)||result==TOUCH_IO_ERROR||result==TOUCH_BAD_FRAME);
+            ((result==TOUCH_NONE&&touch_empty_reports>=2u&&!irq_high&&!touch_poll_only)||result==TOUCH_IO_ERROR||result==TOUCH_BAD_FRAME);
         if(cancelled){control_gesture.invalid=true;layout_contact.invalid=true;}
-        if (state.down && (pr_touch_release(result,now-last_contact,touch_empty_reports,irq_high)||cancelled)) {
+        if (state.down && (released||cancelled)) {
             state.down=false;
             profile_control_release(now);
             contact_blocked=false;brightness_drag=false;
@@ -1504,6 +1574,9 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
     if (first || moved) status_dirty=true;
     if(first&&power_wake(now,true)){contact_blocked=true;return;}
     if(!state.mapped||contact_blocked||dormant_touch_guard){if(control_gesture.active){control_gesture.invalid=true;layout_contact.invalid=true;diag_ui_touch_feedback(0,0,false);}return;}
+    /* A real, mapped, unguarded contact is the proof needed to re-arm
+     * fallback after a reboot. Never unlock merely on INFO or idle. */
+    touch_reboot_unlock();
     ui_page_t before=diag_ui_page();
     if(before==UI_STORAGE){
         if(first&&sample.count==1u){
@@ -1559,6 +1632,7 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
     }
     if(first) {
         if(sample.count!=1u&&before!=UI_TOUCH){contact_blocked=true;return;}
+        diag_ui_touch_feedback(state.x,state.y,true);
         ui_action_t action=diag_ui_tap(state.x,state.y,&state);
         route_page_change(before,diag_ui_page());
         if(action==UI_ACTION_BLASTER_OPEN){
@@ -1645,6 +1719,10 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
             }
             return;
         }
+        if(action==UI_ACTION_DISPLAY_ROTATE){
+            state.prefs.display_rotated=!state.prefs.display_rotated;
+            apply_display_orientation();settings_dirty();diag_ui_open(UI_APPEARANCE,&state);return;
+        }
         if(action==UI_ACTION_BOOT_TOGGLE){
             contact_blocked=true;state.prefs.startup_animation=!state.prefs.startup_animation;
             settings_dirty();diag_ui_settings_refresh(&state);return;
@@ -1656,7 +1734,9 @@ static void update_touch(uint32_t now,touch_result_t result,touch_sample_t sampl
             state.prefs=pr_ui_defaults();state.prefs.battery_fitted=fitted;
             state.prefs.battery_gain_permille=previous.battery_gain_permille;
             state.prefs.active_known=previous.active_known;memcpy(state.prefs.active_id,previous.active_id,16);
-            state.policy=pr_policy_default();settings_dirty();show_page(UI_MENU_MORE);return;
+            state.policy=pr_policy_default();
+            if(previous.display_rotated!=state.prefs.display_rotated)apply_display_orientation();
+            settings_dirty();show_page(UI_MENU_MORE);return;
         }
         if(action>=UI_ACTION_LAN_START&&action<=UI_ACTION_UPDATE_INSTALL){
             contact_blocked=true;
@@ -1884,6 +1964,71 @@ static void power_lan_idle_tick(uint32_t now,bool lan){
         network_ui_sync();status_dirty=true;
     }
 }
+/* Never carry a pre-dormant gesture or cached I2C report across wake.
+ * Guard against stale contacts until the reset controller reports idle. */
+static void touch_wake_state(bool ready,uint32_t now){
+    if(!ready)touch_quarantine();
+    state.touch_ready=ready;state.irq_count=touch_irq_count();
+    state.down=false;state.have_sample=false;state.mapped=false;
+    touch_result_pending=false;consecutive_io_errors=0;touch_empty_reports=0;
+    control_gesture=(pr_touch_gesture_t){0};pdp4_input_cancel(&layout_contact);
+    brightness_drag=false;storage_dragging=false;
+    dormant_touch_guard=ready;contact_blocked=ready;touch_guard_after_reset=ready;touch_poll_only=false;
+    dormant_touch_at=now;status_dirty=true;
+}
+/* A second attempt repeats the actual cold reset strap, not merely an
+ * I2C peripheral reset. Keep the panel dark and release its reset driver
+ * before asserting touch reset; then restore the LCD before probing. */
+static bool touch_reset_restore(void){
+    bool visible=state.screen_stage<PR_POWER_LIGHT_SLEEP;
+    if(visible)display_sleep(true);
+    display_touch_reset();touch_suspend();touch_hw_prepare();
+    if(visible)display_sleep(false);
+    bool ready=touch_recover_safe(); /* Remain at 100 kHz for recovery. */
+    touch_wake_state(ready,now_ms());
+    if(visible){
+        diag_ui_open(diag_ui_page(),&state);display_flush();
+        display_brightness(pr_policy_level(&state.policy,state.screen_stage));
+    }
+    return ready;
+}
+static void touch_recovery_tick(uint32_t now){
+    if(state.touch_ready||!touch_recovery.armed||
+       state.screen_stage==PR_POWER_DEEP_SLEEP)return;
+    if(power_work_busy(now)||adc_active)return;
+    if(pr_touch_recovery_exhausted(&touch_recovery)){
+        /* No automatic reset for a cold-boot failure, an aborted non-key
+         * sleep, or a previous fallback not yet proven by a real touch. */
+        bool quiet_active=(int32_t)(now-touch_recovery.due)>=0&&
+            state.screen_stage<PR_POWER_LIGHT_SLEEP&&!power_service_busy(now)&&
+            !settings_save_pending&&!state.policy_dirty&&!state.prefs_dirty&&
+            !radio_lease_valid&&!bt_intent&&!bt_bonds.action&&!control_gesture.active&&!layout_contact.active;
+        pr_touch_fallback_t fallback=pr_touch_fallback_decide(touch_reboot_allowed,touch_reboot_locked,quiet_active);
+        if(fallback==PR_TOUCH_FALLBACK_BLOCKED){
+            touch_recovery.armed=false;
+            puts("Touch recovery exhausted; manual retry available.");return;
+        }
+        if(fallback!=PR_TOUCH_FALLBACK_RESET)return;
+        /* The same core-1 quiescence gate as dormant protects outstanding
+         * transactions. No flash write, forced radio reset, or macro replay. */
+        if(!pr_net_dormant_begin())return;
+        /* No stdio or other shared lock acquisition after parking core 1.
+         * The next boot records the fallback reason in its console log. */
+        touch_reboot_locked=true;touch_recovery.armed=false;
+        touch_reboot_now();
+        pr_net_dormant_end(); /* Host-only path. */
+        return;
+    }
+    if(!pr_touch_recovery_due(&touch_recovery,now))return;
+    power_cpu_boost();
+    bool full=pr_touch_recovery_full_reset(&touch_recovery);
+    bool ready=full?touch_reset_restore():touch_recover_safe();
+    now=now_ms();pr_touch_recovery_attempted(&touch_recovery,now);
+    touch_wake_state(ready,now);
+    if(!ready)++state.errors;
+    printf("Touch wake %s: %s (%u retries left)\n",
+           full?"hardware reset":"safe I2C",touch_check_text(),touch_recovery.remaining);
+}
 static bool power_dormant_tick(uint32_t now){
     if(state.screen_stage!=PR_POWER_LIGHT_SLEEP||!pr_power_deep_due(&state.policy,now-last_input))return false;
     if(dormant_fault)return false;
@@ -1914,7 +2059,8 @@ static bool power_dormant_tick(uint32_t now){
     /* No display or UART traffic survives this point. Release I2C and hold
      * touch reset. Both processors, PLLs and system timer stop in dormant.
      * ADC has already been disabled by power_read_adc; IR/DMAs are idle. */
-    bool was_touch_ready=state.touch_ready;
+    touch_recovery=(pr_touch_recovery_t){0};
+    touch_reboot_allowed=false;touch_poll_only=false;
     display_touch_reset();touch_suspend();
     state.touch_ready=false;touch_result_pending=false;
     uint8_t wake=0;
@@ -1945,18 +2091,26 @@ static bool power_dormant_tick(uint32_t now){
             raw&=matrix_raw()&KEY_VALID_MASK;
         }
     }
-    touch_resume();
-    state.touch_ready=was_touch_ready;
-    state.irq_count=touch_irq_count();consecutive_io_errors=0;touch_empty_reports=0;
+    /* Match startup: reset strap/pads first, final LCD restoration next,
+     * then verify INFO and actual report/ACK traffic on the new bus. */
+    touch_hw_prepare();
     display_clock_changed();
+    /* Restore panel with its backlight still dark. power_wake() below
+     * will redraw/illuminate using the verified controller state. */
+    if(wake&PR_WAKE_KEY)display_sleep(false);
+    bool touch_ok=touch_probe();
+    touch_wake_state(touch_ok,now_ms());
+    if(!touch_ok)++state.errors;
     if(wake&PR_WAKE_KEY){
+        power_wake(now_ms(),true);
         if(raw)matrix_update_raw(now_ms(),raw);
-        if(state.screen_stage>=PR_POWER_LIGHT_SLEEP)power_wake(now_ms(),true);
         last_user_input=now_ms();
     }
     power_read_pins();power_read_adc();
-    dormant_touch_guard=state.touch_ready;contact_blocked=state.touch_ready;
-    dormant_touch_at=now_ms();status_dirty=true;
+    touch_wake_state(touch_ok,now_ms());
+    touch_reboot_allowed=(wake&PR_WAKE_KEY)!=0;
+    pr_touch_recovery_arm(&touch_recovery,now_ms());
+    printf("Touch dormant restore: %s\n",touch_check_text());
     return true;
 }
 
@@ -1982,6 +2136,7 @@ static void ui_touch_dispatch(uint32_t *last_keys){
 }
 
 int main(void) {
+    bool fallback_boot=touch_reboot_boot();
     ir_hw_idle();
     probe_flash();
     pr_cpu_hw_init(&state.cpu);
@@ -2010,17 +2165,26 @@ int main(void) {
     state.battery.gain_permille=state.prefs.battery_gain_permille;diag_ui_set_theme(state.prefs.theme);
     state.profile=&profile_store.view;state.directory=&profile_store.dir;state.profile_persistent=profile_store.persistent;
     for(unsigned i=0;i<3;++i) state.jedec[i]=jedec[i];
+    display_set_rotated(state.prefs.display_rotated);
+    state.transform=pr_touch_orientation(state.prefs.display_rotated);
     touch_hw_prepare();
     display_init();
     probe_touch();
     matrix_init();
+    if(fallback_boot){
+        /* Do not emit the key that happened to be held across reboot. */
+        uint16_t held=matrix_raw()&KEY_VALID_MASK;
+        key_debounce(&state.keys,held,now_ms());route_inhibit|=held;
+        touch_wake_state(state.touch_ready,now_ms());
+        puts("Touch recovery boot; persisted profile restored without activity replay.");
+    }
     power_hw_init();
     // Fitted cell is a user-confirmed preference, not automatic detection.
     sleep_ms(25);
     for(unsigned i=0;i<3;++i) { power_read_pins(); sleep_ms(20); }
     power_read_adc();network_ui_sync();
     display_brightness(state.policy.brightness);
-    if(state.prefs.startup_animation)diag_ui_splash();
+    if(state.prefs.startup_animation&&!fallback_boot)diag_ui_splash();
     show_page(UI_HOME);
     pr_mqtt_seed(update_token(now_ms()));
     pr_net_start();
@@ -2266,6 +2430,7 @@ int main(void) {
             status_dirty=false;
         }
         display_service();ir_hw_service(&ir_hardware);
+        touch_recovery_tick(now_ms());
         power_tick(now_ms());
         if(power_dormant_tick(now_ms())){
             /* The RP2040 timer pauses while dormant. Rebase periodic

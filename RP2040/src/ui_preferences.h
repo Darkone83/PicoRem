@@ -13,6 +13,7 @@ typedef enum {
 typedef struct {
     uint8_t theme,wallpaper;
     bool startup_animation;
+    bool display_rotated; /* 180 degrees relative to the original portrait orientation */
     bool battery_fitted;
     bool cpu_fixed; /* false: adaptive clock; true: boot frequency */
     bool active_known; /* an explicit selection (including no active device) */
@@ -26,7 +27,7 @@ static inline pr_ui_preferences_t pr_ui_defaults(void){
 }
 static inline bool pr_ui_valid(const pr_ui_preferences_t *p){return battery_gain_valid(p->battery_gain_permille)&&p->theme<PR_THEME_COUNT&&(p->wallpaper==PR_WALL_NONE||p->wallpaper<PR_WALL_COUNT);}
 static inline bool pr_ui_equal(const pr_ui_preferences_t *a,const pr_ui_preferences_t *b){
-    return a->battery_gain_permille==b->battery_gain_permille&&a->theme==b->theme&&a->wallpaper==b->wallpaper&&a->startup_animation==b->startup_animation&&a->battery_fitted==b->battery_fitted&&a->cpu_fixed==b->cpu_fixed&&a->active_known==b->active_known&&(!a->active_known||!memcmp(a->active_id,b->active_id,16));
+    return a->battery_gain_permille==b->battery_gain_permille&&a->theme==b->theme&&a->wallpaper==b->wallpaper&&a->startup_animation==b->startup_animation&&a->display_rotated==b->display_rotated&&a->battery_fitted==b->battery_fitted&&a->cpu_fixed==b->cpu_fixed&&a->active_known==b->active_known&&(!a->active_known||!memcmp(a->active_id,b->active_id,16));
 }
 static inline const char *pr_theme_name(unsigned theme){
     static const char *const names[PR_THEME_COUNT]={"Graphite","Violet","Amber","Daylight"};

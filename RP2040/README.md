@@ -1,4 +1,4 @@
-# PicoRem RP2040 firmware — r0.22.2
+# PicoRem RP2040 firmware — r0.22.6
 
 The primary controller owns the touchscreen UI, infrared transmission, physical keys, profile storage, power management, USB configuration and the local network application.
 
@@ -44,6 +44,12 @@ IR transmission and IR blaster operation use the dual emitters. The current PCB 
 With [ESP32-S3 Modem v1.7](../ESP32-S3/README.md), profiles can route commands to Wi-Fi/UDP, supported BLE GATT endpoints, BLE HID hosts and MQTT brokers alongside IR. The RP2040 owns the user interface, physical key and gesture dispatch, activity sequences, profile storage and power schedule. The modem owns network/radio sessions, BLE pairing and MQTT TCP/TLS publishing.
 
 Configure MQTT broker slots through **Settings → Connections → MQTT** on the remote or [Studio](../Studio/README.md) over USB. MQTT commands name a configured slot, topic, QoS and payload. MQTT is a one-shot action; no hold-repeat is generated.
+
+## Display and navigation
+
+In **Settings → Display & theme → Rotation**, switch between Normal and 180° portrait orientation. Touch coordinates follow the display, and the preference is saved across restarts and sleep cycles. Existing layouts and physical key mappings do not need to be changed.
+
+The handheld UI uses rounded controls, active-only Wi-Fi/BLE/USB icons and targeted screen updates. Returning to a profile restores its last page during the current boot; resuming an active activity does not replay its start sequence. The LCD compatibility mode remains available if the faster SPI bus causes display artifacts.
 
 ## References
 
@@ -92,7 +98,7 @@ threshold.
 Deep sleep is available on battery power after pending operations have
 finished and the network has had time to become quiet. The RP2040 suspends
 its LCD, touch, ADC, SPI and UART activity, parks Core 1 and stops its main
-clock sources. The touch controller is held in reset. On waking from dormant mode, the firmware restores its GPIO receivers and I²C state, clears stale contacts, checks controller readiness at safe speed and uses bounded recovery retries if needed. USB and firmware
+clock sources. The touch controller is held in reset. On waking from dormant mode, the firmware restores its GPIO receivers and I²C state, clears stale contacts, verifies touch information, report and acknowledgement at safe speed, and uses bounded recovery retries if needed. If recovery after a physical-key wake fails, a guarded one-time reboot can restore operation without replaying activity commands. USB and firmware
 update activity prevent dormant entry. Press a physical button to wake
 before using USB or Wi-Fi configuration. The modem controls its own radio
 and power states using the existing UART protocol.

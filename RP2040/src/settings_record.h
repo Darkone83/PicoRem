@@ -13,6 +13,9 @@
 #define PR_CFG_RECORD_BYTES 88u
 #define PR_CFG_NET_START 88u
 #define PR_CFG_NET_END 200u
+#define PR_CFG_ROT_START PR_CFG_NET_END
+#define PR_CFG_ROT_END 216u
+_Static_assert(PR_CFG_ROT_END<=256u,"Rotation extension fits in existing flash page");
 _Static_assert(PR_CFG_NET_END<=256u,"Network journal fits in one flash page");
 static inline void pr_policy_pack(uint8_t *b,const pr_power_policy_t *p){
     b[0]=p->brightness;b[1]=b[2]=b[3]=0;
@@ -93,5 +96,25 @@ static inline bool pr_cfg_read_wifi(const uint8_t *b,pr_wifi_session_t *wifi){
     if(n&&!pr_wifi_session_valid(x+8,n))return false;
     for(unsigned i=8+n;i<PR_CFG_NET_END-PR_CFG_NET_START-4;i++)if(x[i])return false;
     wifi->len=(uint8_t)n;if(n)memcpy(wifi->data,x+8,n);return true;
+}
+/* Optional, generation-bound local orientation extension after NET1.
+ * Older firmware ignores this tail; erased/default records stay compatible.
+ * The old 88-byte pr_cfg_pack/read interfaces and network payload are unchanged. */
+static inline void pr_cfg_pack_rotation(uint8_t *b,const pr_ui_preferences_t *ui,uint32_t generation){
+    uint8_t *x=b+PR_CFG_ROT_START;
+    memset(x,255,PR_CFG_ROT_END-PR_CFG_ROT_START);
+    if(!ui->display_rotated)return;
+    memcpy(x,"ROT1",4);prm_put32(x+4,generation);
+    x[8]=1;x[9]=x[10]=x[11]=0;
+    prm_put32(x+12,prm_crc32(x,12));
+}
+static inline bool pr_cfg_read_rotation(const uint8_t *b,pr_ui_preferences_t *ui,uint32_t generation){
+    const uint8_t *x=b+PR_CFG_ROT_START;
+    ui->display_rotated=false;
+    bool erased=true;for(unsigned i=0;i<PR_CFG_ROT_END-PR_CFG_ROT_START;++i)if(x[i]!=255)erased=false;
+    if(erased)return true;
+    if(memcmp(x,"ROT1",4)||prm_get32(x+4)!=generation||x[8]!=1||
+       x[9]||x[10]||x[11]||prm_get32(x+12)!=prm_crc32(x,12))return false;
+    ui->display_rotated=true;return true;
 }
 #endif

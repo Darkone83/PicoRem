@@ -33,7 +33,8 @@ static inline void pr_cfg_boot(pr_power_store_t *s,bool flash_ok){
     s->persistent=pr_cfg_owned(a)&&pr_cfg_owned(b);
     pr_power_policy_t p,q;pr_ui_preferences_t u,v;uint32_t x=0,y=0;
     pr_wifi_session_t wa,wb;
-    bool av=pr_cfg_read(a,&p,&u,&x)&&pr_cfg_read_wifi(a,&wa),bv=pr_cfg_read(b,&q,&v,&y)&&pr_cfg_read_wifi(b,&wb);
+    bool av=pr_cfg_read(a,&p,&u,&x)&&pr_cfg_read_wifi(a,&wa)&&pr_cfg_read_rotation(a,&u,x),
+         bv=pr_cfg_read(b,&q,&v,&y)&&pr_cfg_read_wifi(b,&wb)&&pr_cfg_read_rotation(b,&v,y);
     if(av&&(!bv||x==y||(uint32_t)(x-y)<0x80000000u)){
         s->saved=p;s->saved_ui=u;s->saved_wifi=wa;s->generation=x;s->active=0;
     }else if(bv){s->saved=q;s->saved_ui=v;s->saved_wifi=wb;s->generation=y;s->active=1;}
@@ -51,13 +52,13 @@ static inline uint16_t pr_cfg_save_network(pr_power_store_t *s,const pr_power_po
     if(!pr_cfg_owned(ptr))return PRM_BAD_STATE;
     uint32_t gen=s->generation+1u;if(!gen)gen=1u;
     uint8_t page[256] __attribute__((aligned(4)));
-    memset(page,255,sizeof page);pr_cfg_pack(page,p,ui,gen);pr_cfg_pack_wifi(page,wifi);
+    memset(page,255,sizeof page);pr_cfg_pack(page,p,ui,gen);pr_cfg_pack_wifi(page,wifi);pr_cfg_pack_rotation(page,ui,gen);
     uint32_t off=PR_CFG_START+side*PR_CFG_SECTOR;
     uint32_t irq=pr_flash_guard_begin();
     flash_range_erase(off,PR_CFG_SECTOR);pr_flash_guard_end(irq);
     irq=pr_flash_guard_begin();flash_range_program(off,page,sizeof page);pr_flash_guard_end(irq);
     pr_power_policy_t readback;pr_ui_preferences_t read_ui;pr_wifi_session_t read_wifi;uint32_t g;
-    if(!pr_cfg_read(ptr,&readback,&read_ui,&g)||g!=gen||!pr_policy_equal(&readback,p)||!pr_ui_equal(&read_ui,ui)||!pr_cfg_read_wifi(ptr,&read_wifi)||!pr_wifi_equal(&read_wifi,wifi))return PRM_FLASH_ERROR;
+    if(!pr_cfg_read(ptr,&readback,&read_ui,&g)||g!=gen||!pr_cfg_read_rotation(ptr,&read_ui,g)||!pr_policy_equal(&readback,p)||!pr_ui_equal(&read_ui,ui)||!pr_cfg_read_wifi(ptr,&read_wifi)||!pr_wifi_equal(&read_wifi,wifi))return PRM_FLASH_ERROR;
     s->saved=readback;s->saved_ui=read_ui;s->saved_wifi=read_wifi;s->generation=gen;s->active=(int)side;
     return PRM_OK;
 #else

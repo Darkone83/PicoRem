@@ -5,6 +5,8 @@
 #define LCD_WIDTH 240u
 #define LCD_HEIGHT 320u
 void display_init(void);
+/* Relative to the calibrated original portrait orientation. */
+void display_set_rotated(bool rotated);
 void display_service(void);
 void display_set_wait_hook(void (*hook)(void));
 void display_flush(void);

@@ -3,7 +3,7 @@
 #include "pdp4_layout.h"
 /* Geometry and hit testing consume a validated, immutable view only. */
 typedef struct {unsigned x,y,w,h;} pdp4_rect_t;
-enum {PDP4_HIT_NONE=-1,PDP4_HIT_EXIT=-2,PDP4_HIT_PREV=-3,PDP4_HIT_NEXT=-4,PDP4_HIT_ALL=-5};
+enum {PDP4_HIT_NONE=-1,PDP4_HIT_EXIT=-2,PDP4_HIT_PREV=-3,PDP4_HIT_NEXT=-4,PDP4_HIT_ALL=-5,PDP4_HIT_SELECTOR=-6};
 static inline pdp4_rect_t pdp4_rect(const uint8_t *w){
     return (pdp4_rect_t){w[2]*PDP4_GRID,PDP4_HEADER_PX+w[3]*PDP4_GRID,w[4]*PDP4_GRID,w[5]*PDP4_GRID};
 }

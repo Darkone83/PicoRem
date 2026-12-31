@@ -30,7 +30,10 @@ static const ui_palette_t palettes[PR_THEME_COUNT]={
     {RGB(236,240,244),RGB(220,228,236),RGB(250,251,253),RGB(222,232,240),RGB(155,173,188),RGB(18,29,40),RGB(70,86,102),RGB(0,86,116),RGB(0,106,59),RGB(200,236,216),RGB(142,85,0),RGB(169,26,45),RGB(186,203,218),RGB(198,225,235)}
 };
 static const ui_palette_t *pal=&palettes[0];
-void diag_ui_set_theme(unsigned theme){pal=&palettes[theme<PR_THEME_COUNT?theme:0];}
+static bool header_valid;
+void diag_ui_set_theme(unsigned theme){
+    pal=&palettes[theme<PR_THEME_COUNT?theme:0];header_valid=false;
+}
 #define BG (pal->bg)
 #define BAR (pal->bar)
 #define PANEL (pal->panel)
@@ -80,9 +83,49 @@ const ui_delete_target_t *diag_ui_delete_target(void){return &delete_target;}
 typedef struct {uint16_t x,y,w,h;uint8_t index;bool accent;} profile_hit_t;
 static profile_hit_t profile_hits[13];
 static unsigned profile_hit_count;
-static bool library_accent[4];
+
 static profile_hit_t touch_outline;
 static bool touch_outline_active;
+/* Rendered, actionable system controls: only touch the existing top edge.
+ * Registration is bounded and reset before page redraws. */
+typedef struct {uint16_t x,y,w,h,color;bool enabled;} system_hit_t;
+static system_hit_t system_hits[32];
+static unsigned system_hit_count;
+static int system_pressed=-1;
+static void system_mark(unsigned x,unsigned y,unsigned w,unsigned h,uint16_t color,bool enabled){
+    for(unsigned i=0;i<system_hit_count;++i){
+        system_hit_t *r=&system_hits[i];
+        if(r->x==x&&r->y==y&&r->w==w&&r->h==h){
+            r->color=color;r->enabled=enabled;
+            if(system_pressed==(int)i)system_pressed=-1; /* repaint replaced cue */
+            return;
+        }
+    }
+    if(enabled&&w>10&&system_hit_count<sizeof system_hits/sizeof system_hits[0])
+        system_hits[system_hit_count++]=(system_hit_t){x,y,w,h,color,true};
+}
+static void system_feedback(uint16_t x,uint16_t y,bool on){
+    if(system_pressed>=0){
+        const system_hit_t *r=&system_hits[system_pressed];
+        if(r->w>10)display_fill(r->x+4,r->y,r->w-8,1,r->color);
+        system_pressed=-1;
+    }
+    if(!on)return;
+    for(unsigned i=0;i<system_hit_count;++i){
+        const system_hit_t *r=&system_hits[i];
+        if(r->enabled&&r->w>10&&x>=r->x&&x<r->x+r->w&&y>=r->y&&y<r->y+r->h){
+            display_fill(r->x+4,r->y,r->w-8,1,WHITE);system_pressed=(int)i;return;
+        }
+    }
+}
+static const pdp_entry_t *active_activity_entry(const diag_state_t *s){
+    if(!s->directory||s->activity_active_slot>=s->directory->capacity)return NULL;
+    const pdp_entry_t *e=&s->directory->entries[s->activity_active_slot];
+    return e->used&&e->view.kind?e:NULL;
+}
+static bool selected_activity_active(const diag_state_t *s){
+    return active_activity_entry(s)&&s->activity_active_slot==s->directory->selected;
+}
 static pdp4_view_t preview;
 static unsigned preview_page;
 static int preview_pressed=PDP4_HIT_NONE;
@@ -90,13 +133,34 @@ static bool preview_ram,preview_runtime;
 static uint32_t preview_crc,preview_generation;
 static unsigned layout_feedback=255;
 static bool preview_activity_active,preview_activity_running,preview_activity_stopping;
+/* RAM-only per-profile navigation. A replaced/renamed profile revision
+ * must start at its declared initial page, never an old page number. */
+typedef struct {uint8_t id[16];uint32_t crc,generation;uint8_t page;bool valid;} page_memory_t;
+static page_memory_t page_memory[PDP_MAX_PROFILES+1u];
+static page_memory_t *preview_memory(const diag_state_t *s){
+    unsigned slot=s->directory?s->directory->selected:PDP_MAX_PROFILES;
+    if(slot>=PDP_MAX_PROFILES)slot=PDP_MAX_PROFILES;
+    return &page_memory[slot];
+}
+static void preview_save_page(const diag_state_t *s){
+    if(!preview_runtime||!s->profile)return;
+    page_memory_t *m=preview_memory(s);
+    memcpy(m->id,s->profile->id,sizeof m->id);
+    m->crc=preview_crc;m->generation=preview_generation;m->page=(uint8_t)preview_page;m->valid=true;
+}
 static bool preview_load_runtime(const diag_state_t *s,bool reset){
     if(!s->profile||!s->profile->version4||profile_all){preview_runtime=false;return false;}
     if(!preview_runtime||reset||preview_crc!=s->profile->crc||preview_generation!=s->profile->generation||
        preview.base!=s->profile->blob+PDP4_HEADER_BYTES){
         preview=(pdp4_view_t){0};
         preview_runtime=pdp4_parse(s->profile->blob,s->profile->len,&preview);
-        if(preview_runtime){preview_crc=s->profile->crc;preview_generation=s->profile->generation;preview_page=preview.initial_page;}
+        if(preview_runtime){
+            preview_crc=s->profile->crc;preview_generation=s->profile->generation;preview_page=preview.initial_page;
+            const page_memory_t *m=preview_memory(s);
+            if(m->valid&&m->crc==preview_crc&&m->generation==preview_generation&&
+               !memcmp(m->id,s->profile->id,sizeof m->id)&&m->page<preview.page_count)preview_page=m->page;
+            preview_save_page(s);
+        }
         preview_pressed=PDP4_HIT_NONE;
     }
     return preview_runtime;
@@ -114,17 +178,14 @@ static void touch_border(profile_hit_t h,uint16_t c){
 void diag_ui_touch_feedback(uint16_t x,uint16_t y,bool on){
     if(page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime)){preview_feedback(x,y,on);return;}
     if(touch_outline_active){touch_border(touch_outline,touch_outline.accent?CYAN:EDGE);touch_outline_active=false;}
-    if(!on)return;
+    if(!on){system_feedback(0,0,false);return;}
     if(page==UI_PROFILE){
         for(unsigned i=0;i<profile_hit_count;++i){profile_hit_t h=profile_hits[i];
             if(x>=h.x&&x<h.x+h.w&&y>=h.y&&y<h.y+h.h){touch_outline=h;touch_outline_active=true;break;}
         }
-    }else if(page==UI_DEVICES||page==UI_ACTIVITIES){
-        for(unsigned i=0;i<library_count;++i){unsigned top=79+43*i;
-            if(x>=10&&x<230&&y>=top&&y<top+39){touch_outline=(profile_hit_t){10,top,220,39,0,library_accent[i]};touch_outline_active=true;break;}
-        }
     }
     if(touch_outline_active)touch_border(touch_outline,WHITE);
+    else system_feedback(x,y,true);
 }
 static uint16_t pixels[240u*40u];  // one text/tile buffer, not a framebuffer
 static const pr_wall_entry_t *active_wall(const diag_state_t *s);
@@ -252,28 +313,41 @@ static void control_box(unsigned x,unsigned y,unsigned w,unsigned h,uint16_t col
     control_rect(x+1,y+h-3,w-2,2,color,alpha,wall);
     control_rect(x+3,y+h-1,w-6,1,color,alpha,wall);
 }
+/* Protected 24-pixel header. Each slot owns a fixed strip, so a link or
+ * 1% battery change never clears the title or repaints the control canvas. */
+enum {HEADER_TITLE_END=120u,HEADER_LINK_X=121u,HEADER_BT_X=139u,HEADER_BAT_X=160u};
+static const uint16_t header_wifi[16]={0x0000,0x0000,0x07e0,0x1818,0x2004,0x4002,0x0000,0x0ff0,0x1008,0x0000,0x03c0,0x0420,0x0000,0x0180,0x0180,0x0000};
+static const uint16_t header_ble[16]={0x0000,0x0100,0x0180,0x0140,0x1120,0x0910,0x0520,0x0380,0x0380,0x0520,0x0910,0x1120,0x0140,0x0180,0x0100,0x0000};
+static const uint16_t header_usb[16]={0x0000,0x0180,0x03c0,0x07e0,0x0180,0x019c,0x019c,0x3988,0x3988,0x1190,0x09a0,0x07c0,0x0180,0x03c0,0x03c0,0x0000};
+static void header_icon(unsigned x,const uint16_t mask[16],uint16_t fg){
+    for(unsigned y=0;y<16;++y)for(unsigned i=0;i<16;++i)
+        pixels[y*16+i]=(mask[y]&(0x8000u>>i))?fg:BAR;
+    display_pixels(x,4,16,16,pixels);
+}
 static void battery_icon(unsigned level,bool known,bool charging,bool low) {
-    // 22 x 12 outline and terminal; no filled segments for unknown cell.
-    const uint16_t fg=low?AMBER:(known?CYAN:MUTED);
-    display_fill(208,6,20,1,fg);
-    display_fill(208,17,20,1,fg);
-    display_fill(208,7,1,10,fg);
-    display_fill(227,7,1,10,fg);
-    display_fill(229,9,2,6,fg);
-    if(known) {
-        unsigned bars=level?((level*4u+99u)/100u):0;
-        for(unsigned i=0;i<bars;++i) display_fill(210+i*4,8,3,8,charging?GREEN:fg);
+    const uint16_t fg=charging?GREEN:low?AMBER:known?CYAN:MUTED;
+    unsigned bars=known&&level?((level*4u+99u)/100u):0;
+    /* One transfer, including the terminal and the unfilled portion. */
+    for(unsigned y=0;y<12;++y)for(unsigned x=0;x<24;++x){
+        bool edge=(x<20u&&(y==0u||y==11u||x==0u||x==19u))||
+                  (x>=21u&&x<=22u&&y>=3u&&y<=8u);
+        bool fill=y>=2u&&y<10u&&x>=2u&&x<18u&&((x-2u)%4u)<3u&&((x-2u)/4u)<bars;
+        pixels[y*24+x]=edge?fg:fill?(charging?GREEN:fg):BAR;
     }
+    display_pixels(208,6,24,12,pixels);
 }
 static bool charging(const battery_state_t *b) {
     return battery_estimate_valid(b) && b->pins_valid &&
         battery_usb_present(b)&&(b->pins&(PR_POWER_CHRG|PR_POWER_STDBY))==PR_POWER_CHRG;
 }
+static char header_name[49];
+static unsigned header_link_state,header_bt_state,header_battery_state;
+static bool header_layout;
 static void status(const diag_state_t *s) {
     const battery_state_t *b=&s->battery;
-    display_fill(0,0,240,24,BAR);
-    if(page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime)){
-        char name[49],fit[49];
+    bool layout=page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime);
+    char name[49],fit[49];
+    if(layout){
         const uint8_t *p=pdp4_page(&preview,preview_page);
         if(preview_runtime&&s->profile_uploading)snprintf(name,sizeof name,"Syncing");
         else if(preview_runtime&&(s->profile_key_notice||s->profile_tx_status==IR_TX_ERROR||s->profile_tx_status==IR_NO_CODE))
@@ -282,27 +356,78 @@ static void status(const diag_state_t *s) {
         else if(p&&preview_runtime)snprintf(name,sizeof name,"%.*s",(int)p[6],(const char*)preview.labels+prm_get16(p+4));
         else if(p)snprintf(name,sizeof name,"%s %.*s",preview_ram?"RAM":"Demo",(int)p[6],(const char*)preview.labels+prm_get16(p+4));
         else snprintf(name,sizeof name,"Preview");
-        fit_text(fit,sizeof fit,name,&font_small,86);
-        txt(5,4,&font_small,fit,CYAN,BAR);
-    }else txt(9,2,&font_label,"PicoRem",CYAN,BAR);
-    const char *usb=battery_usb_present(b)?(charging(b)?"USB CHG":"USB"):(!b->pins_valid?"...":"");
-    if(*usb) { unsigned w=width(&font_small,usb); txt(125u-w/2u,4,&font_small,usb,charging(b)?GREEN:WHITE,BAR); }
-    bool known=battery_estimate_valid(b), low=known&&b->level<=10;
-    char estimate[12];
-    if(known) snprintf(estimate,sizeof estimate,"~%u%%",(unsigned)b->level);
-    else snprintf(estimate,sizeof estimate,"--");
-    unsigned w=width(&font_small,estimate);
-    txt(204u-w-2u,4,&font_small,estimate,low?AMBER:WHITE,BAR);
-    battery_icon(b->level,known,charging(b),low);
+    }else snprintf(name,sizeof name,"PicoRem");
+    const pr_font_t *font=layout?&font_small:&font_label;
+    fit_text(fit,sizeof fit,name,font,HEADER_TITLE_END-(layout?5u:9u)-(preview_runtime&&layout?17u:2u));
+    if(!header_valid)display_fill(0,0,240,24,BAR);
+    if(!header_valid||header_layout!=layout||strcmp(header_name,fit)){
+        if(header_valid)display_fill(0,0,HEADER_TITLE_END,24,BAR);
+        txt(layout?5u:9u,layout?4u:2u,font,fit,CYAN,BAR);
+        if(preview_runtime&&layout){
+            display_fill(107,10,3,1,CYAN);display_fill(109,11,3,1,CYAN);display_fill(111,12,1,1,CYAN);
+            display_fill(112,11,3,1,CYAN);display_fill(114,10,3,1,CYAN);
+        }
+        snprintf(header_name,sizeof header_name,"%s",fit);header_layout=layout;
+    }
+    /* SOF activity proves a USB host, unlike charger/VBUS alone. No new
+     * polling, radio wake, or inference from an open Studio COM port. */
+    unsigned link=b->usb_sof_active?2u:
+        (s->wireless.online&&s->wireless.remote.wifi==PRB_CONNECTED?1u:0u);
+    unsigned bt=s->wireless.online&&s->wireless.remote.ble==PRB_CONNECTED;
+    /* Show connected transports only; inactive slots are plain header
+     * background. On disconnect erase just the icon's own rectangle.
+     * A full header redraw already cleared inactive slots. */
+    if(!header_valid||header_link_state!=link){
+        if(link)header_icon(HEADER_LINK_X,link==2u?header_usb:header_wifi,CYAN);
+        else if(header_valid)display_fill(HEADER_LINK_X,4,16,16,BAR);
+        header_link_state=link;
+    }
+    if(!header_valid||header_bt_state!=bt){
+        if(bt)header_icon(HEADER_BT_X,header_ble,CYAN);
+        else if(header_valid)display_fill(HEADER_BT_X,4,16,16,BAR);
+        header_bt_state=bt;
+    }
+    bool known=battery_estimate_valid(b),low=known&&b->level<=10,chg=charging(b);
+    unsigned batt=(known?b->level:255u)|(chg?256u:0u);
+    if(!header_valid||header_battery_state!=batt){
+        if(header_valid)display_fill(HEADER_BAT_X,0,240u-HEADER_BAT_X,24,BAR);
+        char estimate[12];
+        if(known)snprintf(estimate,sizeof estimate,"~%u%%",(unsigned)b->level);
+        else snprintf(estimate,sizeof estimate,"--");
+        unsigned w=width(&font_small,estimate);
+        if(w<=206u-HEADER_BAT_X)txt(206u-w,4,&font_small,estimate,low?AMBER:WHITE,BAR);
+        battery_icon(b->level,known,chg,low);header_battery_state=batt;
+    }
+    header_valid=true;
 }
 /* PDP4 canvas: wallpaper is visible between and through control tiles.
  * Decorations and protected chrome remain opaque. No second framebuffer. */
 static const uint8_t *const preview_masks[]={NULL,icon_home,icon_devices,icon_settings,icon_diag,
     icon_touch,icon_keypad,icon_info,icon_sparkle,icon_back,icon_film,icon_music,icon_activities};
 static const pr_font_t *const preview_fonts[]={&font_small,&font_body,&font_label,&font_title};
-static void preview_border(pdp4_rect_t r,uint16_t c){
-    display_fill(r.x,r.y,r.w,1,c);display_fill(r.x,r.y+r.h-1,r.w,1,c);
-    display_fill(r.x,r.y,1,r.h,c);display_fill(r.x+r.w-1,r.y,1,r.h,c);
+/* Decorative rounding only: PDP4 bounds, grid, stored colors and hit
+ * testing remain byte-for-byte compatible. Keep the large swipe pad square. */
+static void preview_border(const uint8_t *w,uint16_t c){
+    pdp4_rect_t r=pdp4_rect(w);
+    if(w[0]==PDP4_TOUCHPAD||r.w<10u||r.h<10u){
+        display_fill(r.x,r.y,r.w,1,c);display_fill(r.x,r.y+r.h-1,r.w,1,c);
+        display_fill(r.x,r.y,1,r.h,c);display_fill(r.x+r.w-1,r.y,1,r.h,c);
+        return;
+    }
+    /* Match control_box's rounded silhouette. Only paint its perimeter;
+     * don't overwrite wallpaper or decoration pixels in the corners. */
+    display_fill(r.x+3,r.y,r.w-6,1,c);
+    display_fill(r.x+3,r.y+r.h-1,r.w-6,1,c);
+    display_fill(r.x,r.y+3,1,r.h-6,c);
+    display_fill(r.x+r.w-1,r.y+3,1,r.h-6,c);
+    for(unsigned i=0;i<2;++i){
+        unsigned x=i?r.x+r.w-3:r.x+1;
+        display_fill(x,r.y+1,2,1,c);
+        display_fill(x,r.y+r.h-2,2,1,c);
+        unsigned side=i?r.x+r.w-2:r.x+1;
+        display_fill(side,r.y+2,1,1,c);
+        display_fill(side,r.y+r.h-3,1,1,c);
+    }
 }
 static void preview_icon(unsigned id,unsigned cx,unsigned y,unsigned maxw,unsigned maxh,uint16_t fg,uint16_t bg,
         const pr_wall_entry_t *wall,unsigned alpha){
@@ -338,13 +463,15 @@ static void preview_widget(const uint8_t *w,const diag_state_t *s,const pr_wall_
     unsigned type=w[0],id=prm_get16(w+8);
     uint16_t bg=prm_get16(w+10),fg=prm_get16(w+12),edge=prm_get16(w+14);
     unsigned alpha=type==PDP4_TOUCHPAD?CONTROL_PAD_ALPHA:pdp4_interactive(type)?CONTROL_TILE_ALPHA:15u;
-    control_rect(r.x,r.y,r.w,r.h,bg,alpha,wall);
+    if(pdp4_interactive(type)&&type!=PDP4_TOUCHPAD)
+        control_box(r.x,r.y,r.w,r.h,bg,alpha,wall);
+    else control_rect(r.x,r.y,r.w,r.h,bg,alpha,wall);
     if(preview_runtime&&(type==PDP4_ACTIVITY_START||type==PDP4_ACTIVITY_STOP)){
-        bool active=s->directory&&s->activity_active_slot==s->directory->selected;
+        bool active=selected_activity_active(s);
         if(s->activity_running||((type==PDP4_ACTIVITY_START)==active))fg=mix(bg,fg,7);
     }
     if(type==PDP4_SEPARATOR){display_fill(r.x,r.y+r.h/2,r.w,1,edge);return;}
-    if(pdp4_interactive(type))preview_border(r,edge);
+    if(pdp4_interactive(type))preview_border(w,edge);
     char label[64],fit[64];
     memcpy(label,preview.labels+prm_get16(w+18),w[17]);label[w[17]]=0;
     if(type==PDP4_BATTERY){
@@ -369,46 +496,82 @@ static void preview_widget(const uint8_t *w,const diag_state_t *s,const pr_wall_
         preview_icon(id,r.x+r.w/2,r.y+(r.h-ih)/2,availw,ih,fg,bg,wall,alpha);
     }else if(text)txt_control(r.x+(r.w-width(font,fit))/2,r.y+(r.h-font->h)/2,font,fit,fg,bg,wall,alpha);
 }
-static void preview_canvas(const diag_state_t *s){
+static void preview_remember_live(const diag_state_t *s){
+    preview_last_conn=preview_connection(s);preview_last_battery=preview_battery(s);
+    preview_activity_active=selected_activity_active(s);
+    preview_activity_running=s->activity_running;preview_activity_stopping=s->activity_stopping;
+}
+/* Each validated page contains at most 32 widgets. Include all intersecting
+ * members of the dirty set, transitively, before replaying the original
+ * decoration/interactive z-order. Unrelated regions are never cleared. */
+_Static_assert(PDP4_MAX_PAGE_WIDGETS<=32u,"dirty widget mask capacity");
+static void preview_paint_widgets(const diag_state_t *s,const uint8_t *p,uint32_t dirty){
+    if(!p||!dirty)return;
     const pr_wall_entry_t *wall=active_wall(s);
-    control_rect(0,PDP4_HEADER_PX,240,PDP4_ROWS*PDP4_GRID,BG,0u,wall);
-    const uint8_t *p=pdp4_page(&preview,preview_page);
-    if(!p)return;
     unsigned first=prm_get16(p);
     for(unsigned pass=0;pass<2;++pass)for(unsigned i=0;i<p[2];++i){
+        if(!(dirty&(UINT32_C(1)<<i)))continue;
         const uint8_t *w=pdp4_widget(&preview,first+i);
         if(pdp4_interactive(w[0])==(pass!=0))preview_widget(w,s,wall);
     }
-    if(preview_pressed>=0){
+    if(preview_pressed>=0&&(unsigned)preview_pressed>=first&&
+       (unsigned)preview_pressed<first+p[2]&&
+       (dirty&(UINT32_C(1)<<((unsigned)preview_pressed-first)))){
         const uint8_t *w=pdp4_widget(&preview,(unsigned)preview_pressed);
-        if(w)preview_border(pdp4_rect(w),WHITE);
+        if(w)preview_border(w,WHITE);
     }
-    preview_last_conn=preview_connection(s);preview_last_battery=preview_battery(s);
-    preview_activity_active=s->directory&&s->activity_active_slot==s->directory->selected;
-    preview_activity_running=s->activity_running;preview_activity_stopping=s->activity_stopping;
 }
-static bool preview_has_widget(unsigned type){
-    const uint8_t *p=pdp4_page(&preview,preview_page);
-    if(!p)return false;
-    unsigned first=prm_get16(p);
-    for(unsigned i=0;i<p[2];++i)if(pdp4_widget(&preview,first+i)[0]==type)return true;
-    return false;
+static void preview_canvas(const diag_state_t *s){
+    const pr_wall_entry_t *wall=active_wall(s);
+    control_rect(0,PDP4_HEADER_PX,240,PDP4_ROWS*PDP4_GRID,BG,0u,wall);
+    preview_paint_widgets(s,pdp4_page(&preview,preview_page),UINT32_MAX);
+    preview_remember_live(s);
 }
 static void preview_refresh_live(const diag_state_t *s){
     unsigned conn=preview_connection(s),battery=preview_battery(s);
-    if((conn!=preview_last_conn&&preview_has_widget(PDP4_CONNECTION))||
-       (battery!=preview_last_battery&&preview_has_widget(PDP4_BATTERY)))preview_canvas(s);
-    else{preview_last_conn=conn;preview_last_battery=battery;}
+    bool active=selected_activity_active(s);
+    bool activity=preview_runtime&&(active!=preview_activity_active||
+        s->activity_running!=preview_activity_running||s->activity_stopping!=preview_activity_stopping);
+    if(conn==preview_last_conn&&battery==preview_last_battery&&!activity)return;
+    /* The captured pad owns the contact. Keep its visual feedback stable;
+     * the next normal status/power pass catches up from the newest state. */
+    const uint8_t *pressed=preview_pressed>=0?pdp4_widget(&preview,(unsigned)preview_pressed):NULL;
+    if(pressed&&pressed[0]==PDP4_TOUCHPAD)return;
+    const uint8_t *p=pdp4_page(&preview,preview_page);
+    if(!p)return;
+    unsigned first=prm_get16(p);
+    uint32_t dirty=0;
+    for(unsigned i=0;i<p[2];++i){
+        unsigned type=pdp4_widget(&preview,first+i)[0];
+        if((conn!=preview_last_conn&&type==PDP4_CONNECTION)||
+           (battery!=preview_last_battery&&type==PDP4_BATTERY)||
+           (activity&&(type==PDP4_ACTIVITY_START||type==PDP4_ACTIVITY_STOP)))
+            dirty|=UINT32_C(1)<<i;
+    }
+    if(dirty){
+        uint32_t before;
+        do{
+            before=dirty;
+            for(unsigned i=0;i<p[2];++i)if(dirty&(UINT32_C(1)<<i))
+                for(unsigned j=0;j<p[2];++j)if(!(dirty&(UINT32_C(1)<<j))&&
+                    pdp4_overlaps(pdp4_widget(&preview,first+i),pdp4_widget(&preview,first+j)))
+                    dirty|=UINT32_C(1)<<j;
+        }while(dirty!=before);
+        preview_paint_widgets(s,p,dirty);
+    }
+    preview_remember_live(s);
 }
 static void preview_draw(const diag_state_t *s){
     preview_canvas(s);
     display_fill(0,288,240,32,BAR);
     display_fill(0,288,240,1,EDGE);
     if(preview_runtime){
-        for(unsigned i=1;i<4;++i)display_fill(i*60-1,289,1,31,EDGE);
+        display_fill(59,289,1,31,EDGE);display_fill(179,289,1,31,EDGE);
         centered(30,296,&font_small,"Home",WHITE,BAR);
-        centered(90,296,&font_small,"Prev",preview_page?CYAN:MUTED,BAR);
-        centered(150,296,&font_small,"Next",preview_page+1u<preview.page_count?CYAN:MUTED,BAR);
+        centered(77,296,&font_small,"<",preview_page?CYAN:MUTED,BAR);
+        centered(163,296,&font_small,">",preview_page+1u<preview.page_count?CYAN:MUTED,BAR);
+        char position[16];snprintf(position,sizeof position,"%u/%u",preview_page+1u,(unsigned)preview.page_count);
+        centered(120,296,&font_small,position,WHITE,BAR);
         centered(210,296,&font_small,"All",CYAN,BAR);
     }else{
         display_fill(79,289,1,31,EDGE);display_fill(159,289,1,31,EDGE);
@@ -421,14 +584,31 @@ int diag_ui_preview_hit(uint16_t x,uint16_t y){
     return (page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime))?pdp4_hit(&preview,preview_page,x,y):PDP4_HIT_NONE;
 }
 static void preview_feedback(uint16_t x,uint16_t y,bool on){
-    if(preview_pressed>=0){
-        const uint8_t *w=pdp4_widget(&preview,(unsigned)preview_pressed);
-        if(w)preview_border(pdp4_rect(w),prm_get16(w+14));
+    /* Footer/header focus cue uses their already-painted separator or bar.
+     * Diagnostic preview continues to use its own hit-test. */
+    if(preview_runtime){
+        int h=preview_pressed;
+        if(h==PDP4_HIT_SELECTOR)display_fill(5,22,110,1,BAR);
+        else if(h<=PDP4_HIT_EXIT&&h>=PDP4_HIT_ALL){
+            unsigned i=(unsigned)(-h-2);
+            display_fill(i*60u+5,288,50,1,EDGE);
+        }
     }
-    preview_pressed=on?diag_ui_preview_hit(x,y):PDP4_HIT_NONE;
     if(preview_pressed>=0){
         const uint8_t *w=pdp4_widget(&preview,(unsigned)preview_pressed);
-        preview_border(pdp4_rect(w),WHITE);
+        if(w)preview_border(w,prm_get16(w+14));
+    }
+    preview_pressed=on?(preview_runtime?diag_ui_layout_hit(x,y):diag_ui_preview_hit(x,y)):PDP4_HIT_NONE;
+    if(preview_runtime&&preview_pressed<0){
+        if(preview_pressed==PDP4_HIT_SELECTOR)display_fill(5,22,110,1,WHITE);
+        else if(preview_pressed<=PDP4_HIT_EXIT&&preview_pressed>=PDP4_HIT_ALL){
+            unsigned i=(unsigned)(-preview_pressed-2);
+            display_fill(i*60u+5,288,50,1,WHITE);
+        }
+    }
+    if(preview_pressed>=0){
+        const uint8_t *w=pdp4_widget(&preview,(unsigned)preview_pressed);
+        preview_border(w,WHITE);
     }
 }
 void diag_ui_preview_release(uint16_t x0,uint16_t y0,uint16_t x,uint16_t y,const diag_state_t *s){
@@ -444,6 +624,7 @@ void diag_ui_preview_release(uint16_t x0,uint16_t y0,uint16_t x,uint16_t y,const
 bool diag_ui_layout_active(void){return page==UI_PROFILE&&preview_runtime;}
 int diag_ui_layout_hit(uint16_t x,uint16_t y){
     if(!diag_ui_layout_active()||x>=240u||y>=320u)return PDP4_HIT_NONE;
+    if(y<24u)return x<HEADER_TITLE_END?PDP4_HIT_SELECTOR:PDP4_HIT_NONE;
     if(y>=288u){
         if(x<60u)return PDP4_HIT_EXIT;
         if(x<120u)return preview_page?PDP4_HIT_PREV:PDP4_HIT_NONE;
@@ -461,6 +642,10 @@ ui_action_t diag_ui_layout_release(int hit,uint16_t x,uint16_t y,const diag_stat
     if(!diag_ui_layout_active()||hit!=diag_ui_layout_hit(x,y)||s->profile_uploading)return UI_ACTION_NONE;
     if(hit==PDP4_HIT_EXIT){diag_ui_open(UI_HOME,s);return UI_ACTION_NONE;}
     if(s->activity_running)return UI_ACTION_NONE;
+    if(hit==PDP4_HIT_SELECTOR){
+        diag_ui_open(s->profile&&s->profile->kind?UI_ACTIVITIES:UI_DEVICES,s);return UI_ACTION_NONE;
+    }
+    unsigned old_page=preview_page;
     if(hit==PDP4_HIT_ALL){profile_all=true;profile_page=0;profile_category=PDP_GROUP_ALL;command_query[0]=0;diag_ui_profile_refresh(s,false);return UI_ACTION_NONE;}
     if(hit==PDP4_HIT_PREV)--preview_page;
     else if(hit==PDP4_HIT_NEXT)++preview_page;
@@ -473,7 +658,8 @@ ui_action_t diag_ui_layout_release(int hit,uint16_t x,uint16_t y,const diag_stat
         else return UI_ACTION_NONE;
     }else return UI_ACTION_NONE;
     preview_pressed=PDP4_HIT_NONE;
-    status(s);preview_draw(s);return UI_ACTION_NONE;
+    if(preview_page!=old_page){preview_save_page(s);status(s);preview_draw(s);}
+    return UI_ACTION_NONE;
 }
 static void heading(const char *title,const char *subtitle) {
     txt(12,29,&font_title,title,WHITE,BG);
@@ -526,6 +712,7 @@ static void list_card(unsigned y,unsigned h,const char *title,const char *sub,bo
     txt(20,y+(sub?2u:(h-22u)/2u),&font_body,t,enabled?WHITE:MUTED,bg);
     if(sub){fit_text(t,sizeof t,sub,&font_small,204u);txt(20,y+22,&font_small,t,MUTED,bg);}
     if(enabled) txt(212,y+(sub?10u:(h-22u)/2u),&font_body,">",CYAN,bg);
+    system_mark(10,y,220,h,border,enabled);
 }
 static void dirty_card(unsigned y,unsigned h,const char *title,const char *sub,bool enabled,bool accent){
     if(dirty_changed(DIRTY_CARD+y,title,sub,(uint16_t)(enabled|(accent<<1))))list_card(y,h,title,sub,enabled,accent);
@@ -538,10 +725,13 @@ static void menu_card(unsigned y,const char *label,const char *subtitle,const ui
     fit_text(t,sizeof t,subtitle,&font_small,164);
     txt(43,y+21,&font_small,t,MUTED,PANEL);
     txt(214,y+9,&font_small,">",CYAN,PANEL);
+    system_mark(10,y,220,40,EDGE,true);
 }
 static void footer(const char *right) {
     display_fill(0,282,240,38,BAR);
     display_fill(0,282,240,1,EDGE);
+    system_mark(0,282,120,38,EDGE,true);
+    system_mark(120,282,120,38,EDGE,right!=NULL);
     image(9,287,28,icon_back,CYAN,BAR);
     txt(42,291,&font_label,"Back",WHITE,BAR);
     if(right) {
@@ -930,12 +1120,9 @@ static bool battery_equal(const battery_state_t *a,const battery_state_t *b) {
 void diag_ui_power(const diag_state_t *s) {
     const battery_state_t *b=&s->battery;
     if(page==UI_COLOR||page==UI_WALL_PREVIEW) return;
+    status(s); /* checks only visible values, including independent radios */
     if(page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime))preview_refresh_live(s);
     if(battery_cache_valid && battery_equal(b,&shown_battery)) return;
-    bool known=battery_estimate_valid(b), old_known=battery_estimate_valid(&shown_battery);
-    if(!battery_cache_valid || known!=old_known || b->pins_valid!=shown_battery.pins_valid ||
-       battery_usb_state(b)!=battery_usb_state(&shown_battery) || charging(b)!=charging(&shown_battery) ||
-       (known && b->level!=shown_battery.level)) status(s);
     if(page==UI_POWER){power_page_data(b);notice_at(s,263);}
     if(page==UI_USB) usb_page_data(b);
     if(page==UI_BATTERY_CAL)battery_cal_data(b);
@@ -999,9 +1186,12 @@ bool diag_ui_swipe(int dx,int dy,const diag_state_t *s){
     if(page==UI_PROFILE&&preview_runtime){
         unsigned ax=(unsigned)(dx<0?-dx:dx),ay=(unsigned)(dy<0?-dy:dy);
         if(ax<42u||ax<ay+20u)return false;
+        unsigned old_page=preview_page;
         if(dx<0&&preview_page+1u<preview.page_count)++preview_page;
         else if(dx>0&&preview_page)--preview_page;
-        preview_pressed=PDP4_HIT_NONE;status(s);preview_draw(s);return true;
+        preview_pressed=PDP4_HIT_NONE;
+        if(preview_page!=old_page){preview_save_page(s);status(s);preview_draw(s);}
+        return true;
     }
     if(page!=UI_PROFILE)return false;
     unsigned ax=(unsigned)(dx<0?-dx:dx),ay=(unsigned)(dy<0?-dy:dy);
@@ -1013,17 +1203,38 @@ bool diag_ui_swipe(int dx,int dy,const diag_state_t *s){
 /* Command feedback only changes the bottom strip. Redrawing the whole
  * control page on every IR transmission stalls matrix polling over SPI. */
 static void active_line(const diag_state_t *s,char *line,size_t n){
-    if(!profile_valid(s)){snprintf(line,n,"No active profile");return;}
-    snprintf(line,n,s->profile_uploading?"Syncing: %s":"Active: %s",s->profile->name);
+    const pdp_entry_t *active=active_activity_entry(s);
+    if(page==UI_ACTIVITIES){
+        if(s->activity_running)snprintf(line,n,s->activity_stopping?"Ending activity...":"Starting activity...");
+        else if(active)snprintf(line,n,"Active: %s",active->view.name);
+        else snprintf(line,n,s->activity_failed?"Activity failed":"No activity started");
+    }else if(!profile_valid(s))snprintf(line,n,"No controls selected");
+    else snprintf(line,n,s->profile_uploading?"Syncing: %s":"Selected: %s",s->profile->name);
 }
 static void active_strip(const diag_state_t *s,unsigned y){
     char line[80],fit[48];active_line(s,line,sizeof line);fit_text(fit,sizeof fit,line,&font_small,216);
     display_fill(12,y,216,16,BG);txt(12,y,&font_small,fit,profile_valid(s)?CYAN:MUTED,BG);
 }
 static void launcher_tile(unsigned x,unsigned y,unsigned w,unsigned h,const char *label,const uint8_t *mask,uint16_t bg){
-    box(x,y,w,h,bg);image(x+10,y+3,40,mask,WHITE,bg);
-    char fit[40];fit_text(fit,sizeof fit,label,&font_body,w-18);
-    txt(x+9,y+h-25,&font_body,fit,WHITE,bg);
+    box(x,y,w,h,bg);
+    for(unsigned j=0;j<28;++j)for(unsigned i=0;i<28;++i)
+        pixels[j*28+i]=mix(bg,WHITE,alpha_at(mask,(j*40/28)*40+i*40/28));
+    display_pixels(x+(w-28)/2,y+4,28,28,pixels);
+    char fit[40],first[40];unsigned limit=w-12;
+    if(width(&font_small,label)<=limit){
+        centered(x+w/2,y+42,&font_small,label,WHITE,bg);
+    }else{
+        unsigned n=0,last_space=0;
+        while(label[n]&&n+1<sizeof first){first[n]=label[n];first[n+1]=0;if(width(&font_small,first)>limit)break;if(label[n]==' ')last_space=n;++n;}
+        if(last_space)n=last_space;
+        if(n){memcpy(first,label,n);first[n]=0;}
+        else {first[0]=label[0];first[1]=0;n=1;}
+        centered(x+w/2,y+32,&font_small,first,WHITE,bg);
+        const char *rest=label+n;while(*rest==' ')++rest;
+        fit_text(fit,sizeof fit,rest,&font_small,limit);
+        centered(x+w/2,y+47,&font_small,fit,WHITE,bg);
+    }
+    system_mark(x,y,w,h,bg,true);
 }
 static const pdp_entry_t *choice_entry(const diag_state_t *s){
     const pdp_directory_t *d=s->directory;
@@ -1041,10 +1252,24 @@ static void launcher_open_choice(unsigned slot,const diag_state_t *s){
 static void home_active(const diag_state_t *s){
     box(10,69,220,60,ACCENT_BG);
     image(20,84,28,icon_devices,CYAN,ACCENT_BG);
-    char fit[48];fit_text(fit,sizeof fit,profile_valid(s)?s->profile->name:"Set up PicoRem",&font_label,151);
+    const pdp_entry_t *active=active_activity_entry(s);
+    char fit[48],line[64];
+    const char *title=profile_valid(s)?s->profile->name:"Set up PicoRem";
+    char active_title[48];
+    if(active&&!selected_activity_active(s)){snprintf(active_title,sizeof active_title,"Active: %s",active->view.name);title=active_title;}
+    fit_text(fit,sizeof fit,title,&font_label,151);
     txt(59,76,&font_label,fit,WHITE,ACCENT_BG);
-    txt(59,101,&font_small,s->profile_uploading?"Syncing...":profile_valid(s)?"Resume controls":"Choose a device",CYAN,ACCENT_BG);
+    if(s->profile_uploading)snprintf(line,sizeof line,"Syncing...");
+    else if(s->activity_running)snprintf(line,sizeof line,s->activity_stopping?"Ending activity...":"Starting activity...");
+    else if(active&&selected_activity_active(s))snprintf(line,sizeof line,"Active - resume");
+    else if(active&&profile_valid(s))snprintf(line,sizeof line,"Resume: %s",s->profile->name);
+    else if(active)snprintf(line,sizeof line,"Active - choose controls");
+    else if(s->activity_failed)snprintf(line,sizeof line,"Activity failed - controls");
+    else snprintf(line,sizeof line,profile_valid(s)?"Resume controls":"Choose a device");
+    fit_text(fit,sizeof fit,line,&font_small,151);
+    txt(59,101,&font_small,fit,CYAN,ACCENT_BG);
     txt(212,88,&font_small,">",CYAN,ACCENT_BG);
+    system_mark(10,69,220,60,ACCENT_BG,!s->profile_uploading);
 }
 static bool name_has(const char *name,const char *word){
     for(;*name;++name){const char *a=name,*b=word;
@@ -1064,6 +1289,7 @@ static void launcher_draw(const diag_state_t *s){
     const pr_wall_entry_t *w=active_wall(s);
     if(w)display_pixels(0,24,240,296,w->pixels+24u*240u);
     box(9,30,222,34,BAR);txt(16,32,&font_title,"Home",WHITE,BAR);image(197,32,28,icon_settings,CYAN,BAR);
+    system_mark(190,30,41,34,BAR,true);
     home_active(s);
     quick_slots[0]=quick_slots[1]=PDP_NO_KEY;
     unsigned found=0;
@@ -1081,10 +1307,11 @@ static void launcher_draw(const diag_state_t *s){
         launcher_tile(10+113*i,139,107,73,e?e->view.name:i?"Setup":"Add device",
             e?launcher_art(&e->view):i?tile_info:tile_devices,col);
     }
-    launcher_tile(10,219,107,73,"Activities",tile_activities,s->prefs.theme==PR_THEME_GRAPHITE?RGB(34,65,72):PANEL);
-    launcher_tile(123,219,107,73,"Devices",tile_devices,s->prefs.theme==PR_THEME_GRAPHITE?RGB(42,58,83):PANEL);
-    if(s->directory&&s->activity_active_slot<s->directory->capacity&&s->directory->entries[s->activity_active_slot].used&&s->directory->entries[s->activity_active_slot].view.kind){
-        box(10,296,220,22,PANEL);centered(120,298,&font_small,"End active activity",CYAN,PANEL);
+    launcher_tile(10,219,107,60,"Activities",tile_activities,s->prefs.theme==PR_THEME_GRAPHITE?RGB(34,65,72):PANEL);
+    launcher_tile(123,219,107,60,"Devices",tile_devices,s->prefs.theme==PR_THEME_GRAPHITE?RGB(42,58,83):PANEL);
+    if(active_activity_entry(s)&&!s->activity_running){
+        box(10,280,220,40,PANEL);centered(120,292,&font_small,"End active activity",CYAN,PANEL);
+        system_mark(10,280,220,40,PANEL,true);
     }
 }
 /* Everyday controls are deliberately quiet. No raw slots, counters or
@@ -1097,15 +1324,14 @@ void diag_ui_profile_feedback(const diag_state_t *s){
         unsigned kind=s->profile_uploading?1:s->profile_key_notice?2u+s->profile_key_notice:
             (s->profile_tx_status==IR_TX_ERROR||s->profile_tx_status==IR_NO_CODE)?6:s->activity_running?(s->activity_stopping?8:7):0;
         if(kind!=layout_feedback){layout_feedback=kind;status(s);}
-        bool active=s->directory&&s->activity_active_slot==s->directory->selected;
-        if(active!=preview_activity_active||s->activity_running!=preview_activity_running||s->activity_stopping!=preview_activity_stopping)preview_canvas(s);
+        preview_refresh_live(s);
         return;
     }
     unsigned kind=s->profile_uploading?1:s->profile_key_notice==1?2:s->profile_key_notice==2||s->profile_key_notice==3?3:
         s->profile_tx_status==IR_NO_CODE||s->profile_tx_status==IR_TX_ERROR?4:s->profile_radio_busy?5:0;
     if(p->kind){
         // Keep the actual activity start/stop action, not key diagnostics.
-        char caption[40];bool active=s->directory&&s->activity_active_slot==s->directory->selected;
+        char caption[40];bool active=selected_activity_active(s);
         unsigned mode=s->activity_running?5u+256u*s->activity_step+(s->activity_stopping?65536u:0u):6u+kind*256u+(active?131072u:0u)+(s->activity_failed?262144u:0u);
         if(feedback_kind==mode)return;
         feedback_kind=mode;display_fill(10,250,220,31,BG);
@@ -1126,7 +1352,7 @@ void diag_ui_profile_feedback(const diag_state_t *s){
 void diag_ui_profile_refresh(const diag_state_t *s,bool reset_page){
     if(reset_page){profile_page=0;profile_all=false;profile_category=PDP_GROUP_ALL;command_query[0]=0;}
     if(page!=UI_PROFILE)return;
-    touch_outline_active=false;profile_hit_count=0;profile_selected=PDP_NO_KEY;feedback_kind=255;
+    touch_outline_active=false;system_hit_count=0;system_pressed=-1;profile_hit_count=0;profile_selected=PDP_NO_KEY;feedback_kind=255;
     if(s->profile&&s->profile->version4&&preview_load_runtime(s,reset_page)){
         preview_pressed=PDP4_HIT_NONE;layout_feedback=255;status(s);preview_draw(s);diag_ui_profile_feedback(s);return;
     }
@@ -1210,15 +1436,22 @@ static void library_draw(const diag_state_t *s,bool activity){
         if(!e->used||e->view.kind!=(unsigned)activity||!pr_osk_match(e->view.name,library_query))continue;
         if(skipped++<library_page*4u)continue;
         char name[32],details[40];profile_fit(name,sizeof name,e->view.name,&font_body,184);
-        snprintf(details,sizeof details,"%u codes%s",(unsigned)e->view.count,library_manage?" | manage":i==d->selected?" | ACTIVE":"");
-        list_card(79+library_count*43,39,name,details,!s->profile_uploading,i==d->selected);
-        library_accent[library_count]=i==d->selected;library_slots[library_count++]=(uint8_t)i;
+        bool active=activity&&active_activity_entry(s)==e,selected=i==d->selected;
+        if(library_manage)snprintf(details,sizeof details,"%u commands",(unsigned)e->view.count);
+        else if(active)snprintf(details,sizeof details,selected?"Active / selected":"Active activity");
+        else if(selected)snprintf(details,sizeof details,"Selected controls");
+        else details[0]=0;
+        list_card(79+library_count*43,40,name,details[0]?details:NULL,!s->profile_uploading,active||selected);
+        library_slots[library_count++]=(uint8_t)i;
     }
     if(!count)list_card(83,44,activity?"No activities":"Add your first device","Transfer from Studio",!activity,false);
     box(10,252,51,28,PANEL);centered(35,258,&font_small,"Prev",library_page?WHITE:MUTED,PANEL);
     box(65,252,51,28,PANEL);centered(90,258,&font_small,"Next",library_page+1<library_pages?WHITE:MUTED,PANEL);
     box(120,252,52,28,PANEL);centered(146,258,&font_small,"Find",CYAN,PANEL);
     box(176,252,54,28,PANEL);centered(203,258,&font_small,library_manage?"Done":"Manage",CYAN,PANEL);
+    system_mark(10,252,51,28,PANEL,library_page>0);
+    system_mark(65,252,51,28,PANEL,library_page+1<library_pages);
+    system_mark(120,252,52,28,PANEL,true);system_mark(176,252,54,28,PANEL,true);
     footer(NULL);
 }
 static const char *settings_notice(const diag_state_t *s){
@@ -1403,6 +1636,7 @@ static void brightness_draw(const diag_state_t *s){
     display_fill(12,107,216,30,BG);
     box(12,107,48,30,PANEL);centered(36,113,&font_body,"-",v>10?CYAN:MUTED,PANEL);
     box(180,107,48,30,PANEL);centered(204,113,&font_body,"+",v<100?CYAN:MUTED,PANEL);
+    system_mark(12,107,48,30,PANEL,v>10);system_mark(180,107,48,30,PANEL,v<100);
     unsigned knob=PR_BRIGHT_X0+(v-10u)*(PR_BRIGHT_X1-PR_BRIGHT_X0)/90u;
     display_fill(PR_BRIGHT_X0,119,PR_BRIGHT_X1-PR_BRIGHT_X0+1u,6,PANEL2);
     display_fill(PR_BRIGHT_X0,119,knob-PR_BRIGHT_X0+1u,6,CYAN);
@@ -1417,7 +1651,7 @@ static void timeout_text(char *b,size_t n,uint32_t sec){
 static void timeout_rows(const diag_state_t *s){
     const pr_power_policy_t *p=&s->policy;char b[16];
     const uint32_t vals[]={p->dim_s,p->sleep_s,p->idle_s};
-    const char *labels[]={"Idle after","Light sleep after","Deep sleep after"};
+    const char *labels[]={"Dim after","Light sleep after","Deep sleep after"};
     for(unsigned i=0;i<3;++i){
         unsigned y=79u+i*53u;
         timeout_text(b,sizeof b,vals[i]);
@@ -1426,6 +1660,7 @@ static void timeout_rows(const diag_state_t *s){
         box(15,y+20,46,27,PANEL2);centered(38,y+26,&font_body,"-",CYAN,PANEL2);
         centered(120,y+26,&font_body,b,CYAN,PANEL);
         box(178,y+20,47,27,PANEL2);centered(201,y+26,&font_body,"+",CYAN,PANEL2);
+        system_mark(15,y+20,46,27,PANEL2,true);system_mark(178,y+20,47,27,PANEL2,true);
     }
 }
 static void power_settings_draw(const diag_state_t *s){
@@ -1463,18 +1698,28 @@ static void wallpaper_draw(const diag_state_t *s){
     box(160,255,70,24,PANEL);centered(195,259,&font_small,"Next",wall_page?MUTED:WHITE,PANEL);
     footer("Save now");
 }
+static void toggle_card(unsigned y,unsigned h,const char *label,bool on,bool enabled){
+    box(10,y,220,h,EDGE);box(11,y+1,218,h-2,PANEL);
+    char fit[48];fit_text(fit,sizeof fit,label,&font_body,148);
+    txt(20,y+(h-font_body.h)/2,&font_body,fit,enabled?WHITE:MUTED,PANEL);
+    unsigned top=y+(h-18u)/2;
+    uint16_t track=on?ACCENT_BG:PANEL2;
+    box(175,top,45,18,track);box(on?202:178,top+3,15,12,on?CYAN:MUTED);
+    system_mark(10,y,220,h,EDGE,enabled);
+}
 static void appearance_draw(const diag_state_t *s){
     nested_heading("Display & theme",NULL);
     char name[48],value[40];
     snprintf(name,sizeof name,"Theme: %s",pr_theme_name(s->prefs.theme));
-    list_card(79,32,name,NULL,true,true);
+    list_card(75,28,name,NULL,true,true);
     const pr_wall_entry_t *w=active_wall(s);
     snprintf(name,sizeof name,"Wallpaper: %s",w?w->name:"Built-in");
-    list_card(115,32,name,NULL,true,false);
+    list_card(105,28,name,NULL,true,false);
+    list_card(135,28,s->prefs.display_rotated?"Rotation: 180 deg":"Rotation: Normal",NULL,true,false);
     snprintf(value,sizeof value,"Brightness: %u%%",(unsigned)s->policy.brightness);
-    list_card(151,32,value,NULL,true,false);
-    list_card(187,32,s->prefs.startup_animation?"Startup animation: On":"Startup animation: Off",NULL,true,false);
-    list_card(223,32,"Preview startup",NULL,true,false);
+    list_card(165,28,value,NULL,true,false);
+    toggle_card(195,28,"Startup animation",s->prefs.startup_animation,true);
+    list_card(225,28,"Preview startup",NULL,true,false);
     notice_at(s,263);footer("Save now");
 }
 static void theme_draw(const diag_state_t *s){
@@ -1531,7 +1776,7 @@ void diag_ui_rename_result(const diag_state_t *s,uint16_t result){
 /* The status and Back chrome stay fixed while the usage overview scrolls.
  * Coordinates are content-relative; partial glyph rows are clipped in txt_clip. */
 static pr_storage_view_t storage_summary(const diag_state_t *s){
-    uint32_t config=s->policy_persistent&&s->settings_generation&&*s->settings_generation?PR_CFG_NET_END:0;
+    uint32_t config=s->policy_persistent&&s->settings_generation&&*s->settings_generation?PR_CFG_ROT_END:0;
     return pr_storage_view(s->flash_bytes,s->flash_ok,s->firmware_bytes,config,s->directory,s->profile_persistent,s->wallpapers);
 }
 static void storage_rect(unsigned x,int y,unsigned w,unsigned h,uint16_t c){
@@ -1643,7 +1888,7 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
        dest!=page&&dest!=UI_MQTT_BROKER&&dest!=UI_MQTT_PUBLISH&&dest!=UI_OSK)mqtt_draft_clear();
     if(dest==UI_MQTT&&page!=UI_MQTT)mqtt_clear_confirm=false;
     memset(dirty_regions,0,sizeof dirty_regions);bt_view_valid=false;
-    touch_outline_active=false;
+    touch_outline_active=false;system_hit_count=0;system_pressed=-1;
     preview_pressed=PDP4_HIT_NONE;
     if(dest==UI_LAYOUT_PREVIEW&&page!=UI_LAYOUT_PREVIEW){
         preview=(pdp4_view_t){0};preview_runtime=false;
@@ -1670,7 +1915,10 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
     if(dest==UI_PROFILE&&page!=UI_PROFILE&&page!=UI_OSK){profile_page=0;profile_all=false;profile_category=PDP_GROUP_ALL;command_query[0]=0;}
     if(dest!=page&&(dest==UI_DEVICES||dest==UI_ACTIVITIES)&&page!=UI_OSK&&page!=UI_PROFILE_MANAGE&&page!=UI_PROFILE_REMOVE){library_page=0;library_manage=false;library_query[0]=0;}
     page=dest;
-    display_fill(0,0,240,320,BG);
+    /* Header and layout canvas/footer paint all their own pixels. Avoid
+     * streaming a full solid screen immediately before the real content. */
+    if(dest!=UI_LAYOUT_PREVIEW&&!(dest==UI_PROFILE&&preview_runtime)&&
+       !(dest==UI_HOME&&active_wall(s)))display_fill(0,24,240,296,BG);
     status(s); shown_battery=s->battery; battery_cache_valid=true;
     char str[45];
     switch(page) {
@@ -1682,10 +1930,12 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             image(106,79,28,icon_film,CYAN,BG);
             char fit[40];fit_text(fit,sizeof fit,e->view.name,&font_title,220);
             centered(120,119,&font_title,fit,WHITE,BG);
-            char details[40];snprintf(details,sizeof details,"%u start / %u end steps",(unsigned)e->view.seq_count,(unsigned)e->view.stop_count);
-            centered(120,159,&font_small,details,MUTED,BG);
-            list_card(193,44,"Start activity",NULL,!s->profile_uploading,true);
-            list_card(242,39,"Open controls only",NULL,!s->profile_uploading,false);
+            bool active=active_activity_entry(s)==e;
+            const char *details=s->activity_running?"Activity in progress":active?"Currently active":"Not started";
+            centered(120,159,&font_small,details,active?GREEN:MUTED,BG);
+            bool enabled=!s->profile_uploading&&!s->activity_running;
+            list_card(193,44,active?"Resume controls":"Start activity",NULL,enabled,true);
+            list_card(242,39,active?"End activity":"Open controls only",NULL,enabled,false);
             footer(NULL);break;
         }
         case UI_WALLPAPER: wallpaper_draw(s);break;
@@ -1764,8 +2014,8 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             notice_at(s,263);footer("Save now");break;
         case UI_CONNECTIONS:
             nested_heading("Connections",NULL);
-            list_card(79,40,"Bluetooth","Pair and manage devices",true,false);
-            list_card(130,40,"Wi-Fi","Configure from Studio",true,false);
+            dirty_card(79,40,"Bluetooth",s->wireless.online&&s->wireless.remote.ble==PRB_CONNECTED?"Connected":"Pair and manage devices",true,false);
+            dirty_card(130,40,"Wi-Fi",s->wireless.online&&s->wireless.remote.wifi==PRB_CONNECTED?"Connected":"Configure from Studio",true,false);
             list_card(180,40,"System information","Network address and status",true,false);
             list_card(230,40,"MQTT","Broker and test publish",true,false);
             footer(NULL);break;
@@ -1816,11 +2066,12 @@ void diag_ui_open(ui_page_t dest,const diag_state_t *s) {
             heading("Display","Hardware check");
             list_card(83,44,"Color pattern","Tap screen to return",true,false);
             list_card(132,39,"Brightness",NULL,true,false);
-            list_card(179,44,display_safe_bus()?"Compatibility mode":"Fast display",NULL,true,false);
+            snprintf(str,sizeof str,"SPI: %u.%u MHz",display_bus_hz()/1000000u,(display_bus_hz()/100000u)%10u);
+            list_card(179,44,display_safe_bus()?"Compatibility mode":"Fast display",str,true,false);
             footer(NULL); break;
         case UI_IR_BLASTER: blaster_draw(s);break;
         case UI_SYSTEM:
-            nested_heading("System info","PicoRem RC2 / 0.22.1");
+            nested_heading("System info","PicoRem RC2 / 0.22.6");
             system_data(s);
             system_network(s);
             list_card(250,29,"Retry touch probe",NULL,true,false);
@@ -1859,10 +2110,7 @@ ui_page_t diag_ui_page(void) { return page; }
 void diag_ui_status(const diag_state_t *s) {
     if(page==UI_COLOR||page==UI_WALL_PREVIEW) return;
     diag_ui_power(s);
-    if(page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime)){
-        preview_refresh_live(s);
-        return;
-    }
+    if(page==UI_LAYOUT_PREVIEW||(page==UI_PROFILE&&preview_runtime))return;
     if(page==UI_IR_BLASTER){blaster_refresh(s);return;}
     if(page==UI_TOUCH) touch_data(s);
     if(page==UI_WIRELESS) wireless_draw(s);
@@ -1870,6 +2118,10 @@ void diag_ui_status(const diag_state_t *s) {
     if(page==UI_SYSTEM) {
         row_status(131,"Touch CST3530",s->touch_ready?"Online":"Offline",s->touch_ready?GREEN:RED);
         system_network(s);
+    }
+    if(page==UI_CONNECTIONS){
+        dirty_card(79,40,"Bluetooth",s->wireless.online&&s->wireless.remote.ble==PRB_CONNECTED?"Connected":"Pair and manage devices",true,false);
+        dirty_card(130,40,"Wi-Fi",s->wireless.online&&s->wireless.remote.wifi==PRB_CONNECTED?"Connected":"Configure from Studio",true,false);
     }
     if(page==UI_WIFI_INFO&&wifi_view_changed(s))wifi_info_draw(s);
     if(page==UI_MQTT)mqtt_home_draw(s);
@@ -2011,6 +2263,7 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
 
     if(page==UI_COLOR) { diag_ui_open(color_return,s); return UI_ACTION_NONE; }
     if(page==UI_WALL_PREVIEW){diag_ui_open(UI_WALLPAPER,s);return UI_ACTION_NONE;}
+    if(page==UI_HOME&&y>=280)return x>=10&&x<230&&active_activity_entry(s)&&!s->activity_running?UI_ACTION_ACTIVITY_END:UI_ACTION_NONE;
     if(y>=282) {
         if(page==UI_PROFILE){
             if(x<65&&profile_page){--profile_page;diag_ui_profile_refresh(s,false);}
@@ -2018,7 +2271,6 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
             else if(x>=190)diag_ui_open(UI_HOME,s);
             return UI_ACTION_NONE;
         }
-        if(page==UI_HOME){if(y>=296&&s->directory&&s->activity_active_slot<s->directory->capacity&&s->directory->entries[s->activity_active_slot].used&&s->directory->entries[s->activity_active_slot].view.kind)return UI_ACTION_ACTIVITY_END;return UI_ACTION_NONE;}
         if(page==UI_DEVICES||page==UI_ACTIVITIES||page==UI_ACTIVITY_CHOICE){
             if(x<120)diag_ui_open(parent_page(page),s);
             return UI_ACTION_NONE;
@@ -2056,24 +2308,25 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
     if(page==UI_HOME) {
         if(in(x,y,190,26,50,42))diag_ui_open(UI_SETTINGS,s);
         else if(in(x,y,10,69,220,60)&&!s->profile_uploading)diag_ui_open(profile_valid(s)?UI_PROFILE:UI_DEVICES,s);
-        else if(in(x,y,10,219,107,73))diag_ui_open(UI_ACTIVITIES,s);
-        else if(in(x,y,123,219,107,73))diag_ui_open(UI_DEVICES,s);
-        else if(y>=139&&y<212&&!s->profile_uploading){
+        else if(in(x,y,10,219,107,60))diag_ui_open(UI_ACTIVITIES,s);
+        else if(in(x,y,123,219,107,60))diag_ui_open(UI_DEVICES,s);
+        else if((in(x,y,10,139,107,73)||in(x,y,123,139,107,73))&&!s->profile_uploading){
             unsigned i=x>=120;unsigned slot=quick_slots[i];
             if(s->directory&&slot<s->directory->capacity&&s->directory->entries[slot].used){
                 if(s->directory->entries[slot].view.kind){launcher_open_choice(slot,s);return UI_ACTION_NONE;}
                 profile_selected=slot;return UI_ACTION_PROFILE_OPEN;
             }
-            diag_ui_open(i?UI_ADD_DEVICE:UI_DEVICES,s);
+            diag_ui_open(i?UI_SETTINGS:UI_ADD_DEVICE,s);
         }
     } else if(page==UI_ACTIVITY_CHOICE){
-        const pdp_entry_t *e=choice_entry(s);if(!e||s->profile_uploading)return UI_ACTION_NONE;
+        const pdp_entry_t *e=choice_entry(s);if(!e||s->profile_uploading||s->activity_running)return UI_ACTION_NONE;
+        bool active=active_activity_entry(s)==e;
         profile_selected=activity_choice.slot;
-        if(in(x,y,10,193,220,44))return UI_ACTION_PROFILE_START;
-        if(in(x,y,10,242,220,39))return UI_ACTION_PROFILE_OPEN;
+        if(in(x,y,10,193,220,44))return active?UI_ACTION_PROFILE_OPEN:UI_ACTION_PROFILE_START;
+        if(in(x,y,10,242,220,39))return active?UI_ACTION_ACTIVITY_END:UI_ACTION_PROFILE_OPEN;
     } else if(page==UI_DEVICES||page==UI_ACTIVITIES) {
         if(page==UI_DEVICES&&!s->profile_uploading&&(in(x,y,196,31,34,29)||(!library_count&&!library_query[0]&&in(x,y,10,83,220,44)))){diag_ui_open(UI_ADD_DEVICE,s);return UI_ACTION_NONE;}
-        for(unsigned i=0;i<library_count;++i)if(in(x,y,10,79+43*i,220,39)&&!s->profile_uploading){
+        for(unsigned i=0;i<library_count;++i)if(in(x,y,10,79+43*i,220,40)&&!s->profile_uploading){
             profile_selected=library_slots[i];
             if(library_manage&&s->directory&&profile_selected<s->directory->capacity){
                 const pdp_entry_t *e=&s->directory->entries[profile_selected];
@@ -2238,11 +2491,12 @@ ui_action_t diag_ui_tap(uint16_t x,uint16_t y,const diag_state_t *s) {
         else if(in(x,y,10,132,220,39)){brightness_return=UI_DISPLAY;diag_ui_open(UI_BRIGHTNESS,s);}
         else if(in(x,y,10,179,220,44))return UI_ACTION_DISPLAY_BUS_TOGGLE;
     }else if(page==UI_APPEARANCE){
-        if(in(x,y,10,79,220,32))diag_ui_open(UI_THEME,s);
-        else if(in(x,y,10,115,220,32))diag_ui_open(UI_WALLPAPER,s);
-        else if(in(x,y,10,151,220,32)){brightness_return=UI_APPEARANCE;diag_ui_open(UI_BRIGHTNESS,s);}
-        else if(in(x,y,10,187,220,32))return UI_ACTION_BOOT_TOGGLE;
-        else if(in(x,y,10,223,220,32))return UI_ACTION_REPLAY_SPLASH;
+        if(in(x,y,10,75,220,28))diag_ui_open(UI_THEME,s);
+        else if(in(x,y,10,105,220,28))diag_ui_open(UI_WALLPAPER,s);
+        else if(in(x,y,10,135,220,28))return UI_ACTION_DISPLAY_ROTATE;
+        else if(in(x,y,10,165,220,28)){brightness_return=UI_APPEARANCE;diag_ui_open(UI_BRIGHTNESS,s);}
+        else if(in(x,y,10,195,220,28))return UI_ACTION_BOOT_TOGGLE;
+        else if(in(x,y,10,225,220,28))return UI_ACTION_REPLAY_SPLASH;
     }else if(page==UI_WALLPAPER){
         if(in(x,y,10,255,70,24)&&wall_page){--wall_page;diag_ui_open(page,s);}
         else if(in(x,y,160,255,70,24)&&!wall_page){++wall_page;diag_ui_open(page,s);}

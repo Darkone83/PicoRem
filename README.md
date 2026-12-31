@@ -14,15 +14,15 @@ PicoRem is an open-source, offline-first universal remote designed around the Ra
 - Native Rust desktop application with dark and light themes, searchable local device catalogs, IR import, command editing, automatic hybrid physical-key and touchscreen layout suggestions, detailed sync review, backups and profile recovery.
 - USB configuration and, with the ESP32-S3 modem, local Wi-Fi configuration, LAN discovery and wireless RP2040 firmware updates.
 - Bluetooth Low Energy HID (keyboard and media controls) and compatible BLE GATT commands, plus configurable MQTT publish commands for local automation. Mixed IR, BLE and MQTT profiles and activities use the same designer.
-- Configurable display brightness, light sleep and physical-button wake from deep sleep, with independent wireless modem power management.
-- Hardware-assisted IR transmission and display transfers for responsive touchscreen operation.
+- Configurable display brightness and 180° portrait rotation, light sleep and physical-button wake from deep sleep, with independent wireless modem power management.
+- Hardware-assisted IR transmission and targeted, hardware-assisted display transfers for responsive touchscreen operation.
 
 ## Repository layout
 
 | Folder | Contents |
 | --- | --- |
 | [PCB](PCB/) | Revised Gerbers, schematic, component BOM, board renders and archived development PCB |
-| [RP2040](RP2040/) | Handheld firmware r0.22.2 — Pico SDK 2.3.1 |
+| [RP2040](RP2040/) | Handheld firmware r0.22.6 — Pico SDK 2.3.1 |
 | [ESP32-S3](ESP32-S3/) | Wireless modem firmware v1.7 — ESP-IDF 5.5.5 |
 | [Studio](Studio/) | Native Rust Studio r0.8.0 and Windows portable build script |
 | [docs](docs/) | Hardware requirements, architecture, setup and protocol references |

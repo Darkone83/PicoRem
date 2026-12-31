@@ -6,11 +6,12 @@
 #include "hardware/dma.h"
 #include <string.h>
 
-/* Conservative 16 MHz request (15.625 MHz on the standard 125 MHz clock).
- * The ST7789T3 is rated for faster writes, but cable/PCB signal quality
- * must be verified. Set PR_LCD_SAFE_DEFAULT=1 in source for the proven bench fallback. */
+/* Modest 24 MHz request (20.833 MHz with a 125 MHz peripheral clock).
+ * Within the ST7789T3 write timing limit; ribbon/PCB signal integrity
+ * still requires bench verification. The proven 8 MHz compatibility
+ * path is unchanged. Restore 16000000u here if the fast mode is marginal. */
 #ifndef PR_LCD_SPI_HZ
-#define PR_LCD_SPI_HZ 16000000u
+#define PR_LCD_SPI_HZ 24000000u
 #endif
 #ifndef PR_LCD_SAFE_DEFAULT
 #define PR_LCD_SAFE_DEFAULT 0
@@ -19,6 +20,7 @@
 // PicoRem schematic GPIOs, not the stock Pico default SPI pins.
 enum { LCD_SCK=2, LCD_MOSI=3, LCD_DC=4, LCD_CS=5, LCD_RST=6, LCD_BL=7 };
 static bool initialized, sleeping, pwm_active, touch_reset;
+static bool rotated,rotation_pending;
 static unsigned wanted=100, lcd_hz;
 static bool lcd_safe=PR_LCD_SAFE_DEFAULT;
 static void (*lcd_wait_hook)(void);
@@ -242,6 +244,17 @@ static void display_spi_enable(void){
     spi_set_format(spi0,8,SPI_CPOL_0,SPI_CPHA_0,SPI_MSB_FIRST);
     gpio_set_function(LCD_SCK,GPIO_FUNC_SPI);gpio_set_function(LCD_MOSI,GPIO_FUNC_SPI);
 }
+/* Preserve the controller's proven RGB ordering and portrait dimensions;
+ * invert MX/MY only. Drain DMA first when switching a live display. */
+static void display_apply_rotation(void){
+    const uint8_t portrait=rotated?0x00:0xC0;
+    command(0x36,&portrait,1);rotation_pending=false;
+}
+void display_set_rotated(bool flip){
+    if(rotated==flip)return;
+    rotated=flip;rotation_pending=true;
+    if(initialized&&!sleeping){display_flush();display_apply_rotation();}
+}
 void display_touch_reset(void){
     touch_reset=true;
     /* If the LCD and TP reset nets are tied on a module variant, never
@@ -266,10 +279,10 @@ void display_sleep(bool asleep){
         if(touch_reset){
             /* The module may share reset circuitry. Restore panel format
              * and orientation before any pixels, without lighting it. */
-            const uint8_t rgb565=0x55,portrait=0xC0;
-            command(0x3A,&rgb565,1);command(0x36,&portrait,1);
+            const uint8_t rgb565=0x55;
+            command(0x3A,&rgb565,1);display_apply_rotation();
             command(0x21,0,0);command(0x13,0,0);touch_reset=false;
-        }
+        }else if(rotation_pending)display_apply_rotation();
         command(0x29,0,0);lcd_wait_delay(20);sleeping=false;
     }
 }
@@ -281,8 +294,8 @@ void display_init(void) {
     sleep_ms(10); gpio_put(LCD_RST,0); sleep_ms(20); gpio_put(LCD_RST,1); sleep_ms(120);
     command(0x01,0,0); sleep_ms(150);
     command(0x11,0,0); sleep_ms(120);
-    const uint8_t rgb565=0x55, portrait=0xC0;
-    command(0x3A,&rgb565,1); command(0x36,&portrait,1);
+    const uint8_t rgb565=0x55;
+    command(0x3A,&rgb565,1);display_apply_rotation();
     command(0x21,0,0); command(0x13,0,0);
     display_fill(0,0,LCD_WIDTH,LCD_HEIGHT,0);display_flush();
     command(0x29,0,0); sleep_ms(20);

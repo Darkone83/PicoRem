@@ -11,8 +11,9 @@ static const uint8_t cmd_info[4]={0xD0,0x03,0x00,0x00};
 static const uint8_t cmd_report[4]={0xD0,0x07,0x00,0x00};
 static const uint8_t cmd_clear[4]={0xD0,0x00,0x02,0xAB};
 static volatile uint32_t irq_count;
-static bool bus_initialized;
-static unsigned resume_baud=TP_SAFE_BAUD;
+static bool bus_initialized,reset_held;
+static const char *last_check="not probed";
+const char *touch_check_text(void){return last_check;}
 enum { TP_IDLE, TP_REPORT, TP_CLEAR };
 static struct {
     uint8_t phase,written,issued,received;
@@ -26,11 +27,15 @@ static void touch_irq(unsigned gpio, uint32_t events) {
 }
 
 void touch_hw_prepare(void) {
-    poll.phase=TP_IDLE;
+    memset(&poll,0,sizeof poll);
+    gpio_set_irq_enabled(TP_INT,GPIO_IRQ_EDGE_FALL,false);
     // Follow the V2 driver INT-low strap across touch reset. Assert reset first
     // to avoid driving INT against a running controller. Neither signal is
     // ever actively driven high. LCD reset is still untouched at this time.
-    gpio_init(TP_RST);
+    /* A dormant reset is already asserted. Do not briefly release it
+     * with gpio_init before applying the INT-low startup strap. */
+    if(!reset_held)gpio_init(TP_RST);
+    gpio_set_input_enabled(TP_RST,true);
     gpio_pull_up(TP_RST);
     gpio_put(TP_RST, false);
     gpio_set_dir(TP_RST, GPIO_OUT);
@@ -41,7 +46,7 @@ void touch_hw_prepare(void) {
     gpio_put(TP_INT, false);
     gpio_set_dir(TP_INT, GPIO_OUT);
     sleep_ms(20);
-    gpio_set_dir(TP_RST, GPIO_IN);
+    gpio_set_dir(TP_RST, GPIO_IN);reset_held=false;
     sleep_ms(10);
     gpio_set_dir(TP_INT, GPIO_IN);
     gpio_set_input_enabled(TP_INT,true);
@@ -50,8 +55,13 @@ void touch_hw_prepare(void) {
     tp_baud=TP_SAFE_BAUD;tp_actual_baud=i2c_init(i2c0,tp_baud);bus_initialized=true;
     gpio_set_function(TP_SDA, GPIO_FUNC_I2C);
     gpio_set_function(TP_SCL, GPIO_FUNC_I2C);
+    // Dormant explicitly disables both pads. Restore their input receivers.
+    gpio_set_input_enabled(TP_SDA,true);
+    gpio_set_input_enabled(TP_SCL,true);
     gpio_pull_up(TP_SDA);
     gpio_pull_up(TP_SCL);
+    fast_failures=0;
+    gpio_acknowledge_irq(TP_INT,GPIO_IRQ_EDGE_FALL);
     gpio_set_irq_enabled_with_callback(TP_INT, GPIO_IRQ_EDGE_FALL,
                                        true, touch_irq);
 }
@@ -73,33 +83,66 @@ static bool command_read(const uint8_t command[4], uint8_t *data, size_t len,uns
 }
 
 
+static bool touch_bus_released(void){
+    return bus_initialized&&gpio_get(TP_SDA)&&gpio_get(TP_SCL)&&gpio_get(TP_RST);
+}
+
+static void touch_bus_recover(void);
+/* INFO alone cannot prove that the touch report/ACK path works. This
+ * is a bounded commissioning transaction, never a normal input event.
+ * A successfully transferred empty report is legitimate idle data. */
+static bool touch_verify_report(void){
+    uint8_t frame[32];touch_sample_t sample={0};
+    bool read=command_read(cmd_report,frame,sizeof frame,TP_PROBE_TIMEOUT_US);
+    if(!read)touch_bus_recover(); /* Clear restart-on-next after a failed read. */
+    bool ack=i2c_write_timeout_us(i2c0,PR_TOUCH_ADDR,cmd_clear,sizeof cmd_clear,
+                                  false,TP_PROBE_TIMEOUT_US)==(int)sizeof cmd_clear;
+    if(!read){last_check="report read failed";return false;}
+    if(!ack){last_check="report ACK failed";return false;}
+    if(touch_decode_cst3530(frame,sizeof frame,&sample)<TOUCH_NONE){
+        last_check="malformed report";return false;
+    }
+    last_check="INFO/report/ACK OK";return true;
+}
+static bool touch_verify_info(uint8_t info[50]){
+    if(!command_read(cmd_info,info,50,TP_PROBE_TIMEOUT_US)){
+        last_check="INFO read failed";return false;
+    }
+    if(info[2]!=0xCAu||info[3]!=0xCAu){last_check="INFO ID invalid";return false;}
+    return true;
+}
+static bool touch_probe_end(bool ready){
+    gpio_acknowledge_irq(TP_INT,GPIO_IRQ_EDGE_FALL);
+    gpio_set_irq_enabled(TP_INT,GPIO_IRQ_EDGE_FALL,ready);
+    return ready;
+}
 bool touch_probe(void) {
     touch_poll_cancel();
-    if (!gpio_get(TP_SDA) || !gpio_get(TP_SCL) || !gpio_get(TP_RST)) {
-        return false;
+    gpio_set_irq_enabled(TP_INT,GPIO_IRQ_EDGE_FALL,false);
+    if (!touch_bus_released()) {
+        last_check="SDA/SCL/reset not released";return touch_probe_end(false);
     }
     touch_set_bus(TP_SAFE_BAUD);
     uint8_t info[50];
     for (unsigned attempt=0;attempt<5u;++attempt) {
-        if (command_read(cmd_info,info,sizeof info,TP_PROBE_TIMEOUT_US)) {
-            if (info[2]==0xCAu && info[3]==0xCAu) {
-                /* Verify the stable ID, dimensions and version in three INFO
-                 * reports at fast speed. Retain proven slow mode if any
-                 * checked field differs. No undocumented touch registers. */
-                uint8_t check[50];bool fast_ok=true;
-                touch_set_bus(TP_FAST_BAUD);
-                for(unsigned i=0;i<3;++i){
-                    if(!command_read(cmd_info,check,sizeof check,TP_PROBE_TIMEOUT_US)||
-                       check[2]!=0xCAu||check[3]!=0xCAu||
-                       memcmp(info,check,4)||memcmp(info+28,check+28,8)){fast_ok=false;break;}
-                }
-                if(!fast_ok)touch_set_bus(TP_SAFE_BAUD);
-                return true;
+        if(touch_verify_info(info)&&touch_verify_report()){
+            /* Verify the stable ID, dimensions and version as before,
+             * plus report/ACK traffic at the selected bus speed. */
+            uint8_t check[50];bool fast_ok=true;
+            touch_set_bus(TP_FAST_BAUD);
+            for(unsigned i=0;i<3;++i){
+                if(!touch_verify_info(check)||memcmp(info,check,4)||
+                   memcmp(info+28,check+28,8)){fast_ok=false;break;}
             }
+            if(fast_ok)fast_ok=touch_verify_report();
+            if(!fast_ok)return touch_recover_safe();
+            return touch_probe_end(true);
         }
+        /* Do not carry SDK restart/abort state into the next attempt. */
+        touch_bus_recover();
         sleep_ms(10);
     }
-    return false;
+    return touch_probe_end(false);
 }
 
 /* Reset the I2C peripheral on an uncertain transaction, releasing SDA/SCL.
@@ -112,6 +155,11 @@ static void touch_bus_recover(void){
 bool touch_poll_busy(void){return poll.phase!=TP_IDLE;}
 void touch_poll_cancel(void){
     if(touch_poll_busy()){poll.phase=TP_IDLE;touch_bus_recover();}
+}
+void touch_quarantine(void){
+    touch_poll_cancel();
+    gpio_set_irq_enabled(TP_INT,GPIO_IRQ_EDGE_FALL,false);
+    gpio_acknowledge_irq(TP_INT,GPIO_IRQ_EDGE_FALL);
 }
 static void touch_begin_phase(uint8_t phase){
     i2c_hw_t *hw=i2c_get_hw(i2c0);
@@ -187,7 +235,6 @@ done:
 }
 void touch_suspend(void){
     touch_poll_cancel();
-    resume_baud=tp_baud;
     gpio_set_irq_enabled(TP_INT,GPIO_IRQ_EDGE_FALL,false);
     gpio_acknowledge_irq(TP_INT,GPIO_IRQ_EDGE_FALL);
     if(bus_initialized)i2c_deinit(i2c0);
@@ -200,12 +247,26 @@ void touch_suspend(void){
     gpio_set_input_enabled(TP_INT,false);
     /* No guessed controller sleep opcodes. Hold its known active-low
      * hardware reset until a physical key wakes the MCU. */
-    gpio_put(TP_RST,false);gpio_disable_pulls(TP_RST);gpio_set_dir(TP_RST,GPIO_OUT);
+    gpio_put(TP_RST,false);gpio_disable_pulls(TP_RST);gpio_set_dir(TP_RST,GPIO_OUT);reset_held=true;
 }
-void touch_resume(void){
+bool touch_resume(void){
+    /* A reset controller is a new bus session. Start with the same strap,
+     * settling time and INFO/report/ACK validation used at boot; never trust old baud. */
     touch_hw_prepare();
-    touch_set_bus(resume_baud);
-    gpio_acknowledge_irq(TP_INT,GPIO_IRQ_EDGE_FALL);
+    return touch_probe();
+}
+bool touch_recover_safe(void){
+    /* Bounded retry: reset I2C0 only. Keep the shared reset untouched.
+     * Safe-speed INFO, report and ACK must all succeed before going live. */
+    if(!bus_initialized){last_check="I2C not initialized";return false;}
+    touch_poll_cancel();
+    gpio_set_irq_enabled(TP_INT,GPIO_IRQ_EDGE_FALL,false);
+    tp_baud=TP_SAFE_BAUD;
+    touch_bus_recover();
+    fast_failures=0;
+    if(!touch_bus_released()){last_check="SDA/SCL/reset not released";return touch_probe_end(false);}
+    uint8_t info[50];
+    return touch_probe_end(touch_verify_info(info)&&touch_verify_report());
 }
 
 uint32_t touch_irq_count(void) { return irq_count; }
